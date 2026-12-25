@@ -15,7 +15,26 @@ import { fileURLToPath } from 'node:url';
 export const LOCAL_PORT = 54329;
 const dataDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '.pgdata');
 
+/** If a local Postgres is already running (e.g. `npm run dev` in another terminal), reuse it. */
+async function reuseRunning(databases: string[]) {
+  const { default: pg } = await import('pg');
+  const client = new pg.Client({ host: '127.0.0.1', port: LOCAL_PORT, user: 'postgres', password: 'postgres', database: 'postgres' });
+  try {
+    await client.connect();
+  } catch {
+    return null;
+  }
+  for (const db of databases) {
+    const exists = await client.query('select 1 from pg_database where datname = $1', [db]);
+    if (!exists.rowCount) await client.query(`create database "${db}"`);
+  }
+  await client.end();
+  return { stop: async () => undefined }; // not ours to stop
+}
+
 export async function startLocalPostgres(databases = ['hera', 'hera_test']) {
+  const running = await reuseRunning(databases);
+  if (running) return running;
   let stopping = false;
   const pg = new EmbeddedPostgres({
     databaseDir: dataDir,

@@ -54,7 +54,19 @@ export async function connectDb(url = config.databaseUrl) {
     connectionTimeoutMillis: 10_000,
   });
   pool.on('error', (err) => console.error('[db] idle client error', err.message));
-  await pool.query('select 1');
+  try {
+    await pool.query('select 1');
+  } catch (err: any) {
+    const hint =
+      err?.code === '28P01' || /password authentication failed/i.test(err?.message)
+        ? 'The database password in DATABASE_URL is wrong.'
+        : /ENOTFOUND|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT/.test(err?.code || err?.message)
+          ? 'Cannot reach the database host. With Supabase, use the "Session pooler" connection string.'
+          : /Tenant or user not found/i.test(err?.message)
+            ? 'The user name in DATABASE_URL is wrong. With the Supabase pooler it looks like postgres.<project-ref>.'
+            : 'Could not connect to the database.';
+    throw new Error(`${hint} (${err?.code || ''} ${err?.message || err})`);
+  }
   await pool.query(fs.readFileSync(schemaPath, 'utf8'));
   return pool;
 }

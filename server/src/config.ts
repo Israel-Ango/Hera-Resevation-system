@@ -8,6 +8,14 @@ if (isProd && jwtSecret.length < 32) {
   throw new Error('JWT_SECRET must be set to a long random value (32+ characters) in production.');
 }
 
+const dbUrl = process.env.DATABASE_URL || '';
+if (isProd) {
+  if (!dbUrl) throw new Error('DATABASE_URL is not set. Paste your Supabase "Session pooler" connection string into it.');
+  if (!/^postgres(ql)?:\/\//.test(dbUrl)) throw new Error('DATABASE_URL must start with postgresql:// (copy the Supabase "Session pooler" string).');
+  if (dbUrl.includes('[YOUR-PASSWORD]')) throw new Error('DATABASE_URL still contains [YOUR-PASSWORD]. Replace it, brackets included, with your Supabase database password.');
+  if (/@db\.[a-z0-9]+\.supabase\.co/.test(dbUrl)) console.warn('[config] DATABASE_URL is the Supabase "Direct connection" address, which Render cannot reach. Use the "Session pooler" string.');
+}
+
 const sameSite = (process.env.COOKIE_SAMESITE || 'lax').toLowerCase();
 if (!['lax', 'strict', 'none'].includes(sameSite)) {
   throw new Error('COOKIE_SAMESITE must be lax, strict or none.');

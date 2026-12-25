@@ -12,7 +12,7 @@ const dbUrl = process.env.DATABASE_URL || '';
 if (isProd) {
   if (!dbUrl) throw new Error('DATABASE_URL is not set. Paste your Supabase "Session pooler" connection string into it.');
   if (!/^postgres(ql)?:\/\//.test(dbUrl)) throw new Error('DATABASE_URL must start with postgresql:// (copy the Supabase "Session pooler" string).');
-  if (dbUrl.includes('[YOUR-PASSWORD]')) throw new Error('DATABASE_URL still contains [YOUR-PASSWORD]. Replace it, brackets included, with your Supabase database password.');
+  if (/:\[[^\]]*\]@/.test(dbUrl)) throw new Error('The password in DATABASE_URL is wrapped in [square brackets]. Remove the brackets: use postgresql://user:PASSWORD@host, not :[PASSWORD]@.');
   if (/@db\.[a-z0-9]+\.supabase\.co/.test(dbUrl)) console.warn('[config] DATABASE_URL is the Supabase "Direct connection" address, which Render cannot reach. Use the "Session pooler" string.');
 }
 

@@ -5,7 +5,7 @@ services:
     name: hera-hospitality-api
     runtime: node
     rootDir: server
-    plan: starter
+    plan: free # upgrade to starter in Render to avoid the ~30s wake-up after idle periods
     buildCommand: npm ci --include=dev && npm run build
     startCommand: npm start
     healthCheckPath: /api/health

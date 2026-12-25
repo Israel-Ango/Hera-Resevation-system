@@ -1,0 +1,37 @@
+import 'dotenv/config';
+
+const nodeEnv = process.env.NODE_ENV || 'development';
+const isProd = nodeEnv === 'production';
+
+const jwtSecret = process.env.JWT_SECRET || '';
+if (isProd && jwtSecret.length < 32) {
+  throw new Error('JWT_SECRET must be set to a long random value (32+ characters) in production.');
+}
+
+const sameSite = (process.env.COOKIE_SAMESITE || 'lax').toLowerCase();
+if (!['lax', 'strict', 'none'].includes(sameSite)) {
+  throw new Error('COOKIE_SAMESITE must be lax, strict or none.');
+}
+
+export const config = {
+  nodeEnv,
+  isProd,
+  port: Number(process.env.PORT || 4000),
+  mongoUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hera_hospitality',
+  jwtSecret: jwtSecret || 'dev-only-insecure-secret-do-not-use-in-production',
+  corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:5173')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean),
+  cookieSameSite: sameSite as 'lax' | 'strict' | 'none',
+  // SameSite=None requires Secure; production always uses Secure cookies.
+  cookieSecure: isProd || sameSite === 'none',
+  sessionHours: Number(process.env.SESSION_HOURS || 12),
+  trustProxy: process.env.TRUST_PROXY === '1',
+  initial: {
+    adminUsername: process.env.INITIAL_ADMIN_USERNAME || 'Administrator',
+    adminPassword: process.env.INITIAL_ADMIN_PASSWORD || 'Admin',
+    receptionistUsername: process.env.INITIAL_RECEPTIONIST_USERNAME || 'Receptionist',
+    receptionistPassword: process.env.INITIAL_RECEPTIONIST_PASSWORD || 'Password',
+  },
+};

@@ -1,0 +1,30 @@
+# Render Blueprint for the Hera Hospitality API.
+# In Render: New + → Blueprint → select this repository.
+services:
+  - type: web
+    name: hera-hospitality-api
+    runtime: node
+    rootDir: server
+    plan: starter
+    buildCommand: npm ci --include=dev && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: TRUST_PROXY
+        value: "1"
+      - key: COOKIE_SAMESITE
+        value: lax
+      - key: SESSION_HOURS
+        value: "12"
+      - key: JWT_SECRET
+        generateValue: true
+      - key: MONGODB_URI
+        sync: false # paste your MongoDB Atlas connection string in the Render dashboard
+      - key: CORS_ORIGINS
+        sync: false # e.g. https://hera-hospitality.vercel.app
+      - key: INITIAL_ADMIN_PASSWORD
+        sync: false # used once, when the database has no users
+      - key: INITIAL_RECEPTIONIST_PASSWORD
+        sync: false

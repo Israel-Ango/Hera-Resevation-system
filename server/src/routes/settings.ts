@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { getSettings, publicSettings } from '../models/Setting.js';
+import { query } from '../db.js';
+import { getSettings, publicSettings, type SettingsRow } from '../lib/domain.js';
 import { requireRole } from '../middleware/auth.js';
 import { logAudit } from '../lib/audit.js';
 import { isValidTimeZone, todayIn } from '../lib/dates.js';
@@ -23,15 +24,22 @@ const schema = z.object({
 
 router.put('/', requireRole('Administrator'), async (req, res) => {
   const data = schema.parse(req.body);
-  const s = await getSettings();
+  const current = publicSettings(await getSettings());
   const changes: Record<string, { from: unknown; to: unknown }> = {};
   for (const [k, v] of Object.entries(data)) {
-    if (v !== undefined && (s as any)[k] !== v) {
-      changes[k] = { from: (s as any)[k], to: v };
-      (s as any)[k] = v;
-    }
+    const key = k as keyof typeof current;
+    if (v !== undefined && current[key] !== v) changes[k] = { from: current[key], to: v };
   }
-  await s.save();
+  const next = { ...current, ...data };
+  const saved = (
+    await query<SettingsRow>(
+      `update settings set hotel_name = $1, timezone = $2, check_in_time = $3, check_out_time = $4, allow_same_day_turnover = $5,
+              updated_at = now()
+        where key = 'global'
+        returning hotel_name, timezone, check_in_time, check_out_time, allow_same_day_turnover`,
+      [next.hotelName, next.timezone, next.checkInTime, next.checkOutTime, next.allowSameDayTurnover],
+    )
+  ).rows[0];
   if (Object.keys(changes).length) {
     await logAudit(req, 'SETTINGS_UPDATED', {
       summary: `Updated system settings: ${Object.entries(changes).map(([k, v]) => `${k} ${v.from} → ${v.to}`).join(', ')}.`,
@@ -39,7 +47,7 @@ router.put('/', requireRole('Administrator'), async (req, res) => {
       changes,
     });
   }
-  res.json({ settings: publicSettings(s), today: todayIn(s.timezone) });
+  res.json({ settings: publicSettings(saved), today: todayIn(saved.timezone) });
 });
 
 export default router;

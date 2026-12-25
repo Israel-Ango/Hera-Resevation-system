@@ -1,9 +1,6 @@
 import { z } from 'zod';
-import { Types } from 'mongoose';
-
-export const objectId = z
-  .string()
-  .refine((v) => Types.ObjectId.isValid(v) && String(new Types.ObjectId(v)) === v, 'Invalid id');
+/** Record ids are UUIDs. */
+export const objectId = z.string().uuid('Invalid id');
 
 export const pagination = {
   page: z.coerce.number().int().min(1).default(1),

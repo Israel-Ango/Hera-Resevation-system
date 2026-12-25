@@ -1,18 +1,23 @@
 /**
- * End-to-end API test. Runs against a separate database (hera_hospitality_test),
- * which is dropped at the start. Usage: npm test
+ * End-to-end API test. Runs against a separate PostgreSQL database, which is
+ * wiped at the start. Usage: npm test
+ *
+ * By default it starts a private local Postgres (see src/localDb.ts).
+ * Set TEST_DATABASE_URL to use another database instead — NEVER your real one.
  */
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
-import mongoose from 'mongoose';
+import { startLocalPostgres } from '../src/localDb.js';
 
-process.env.MONGODB_URI = process.env.TEST_MONGODB_URI || 'mongodb://127.0.0.1:27017/hera_hospitality_test';
+const localPg = process.env.TEST_DATABASE_URL ? null : await startLocalPostgres(['hera_test']);
+const DB_URL = process.env.TEST_DATABASE_URL || 'postgres://postgres:postgres@127.0.0.1:54329/hera_test';
+process.env.DATABASE_URL = DB_URL;
 
 const { connectDb, disconnectDb } = await import('../src/db.js');
 const { ensureSeed } = await import('../src/seed.js');
 const { createApp } = await import('../src/app.js');
 const { todayIn, addDays } = await import('../src/lib/dates.js');
-const { User } = await import('../src/models/User.js');
+const { query } = await import('../src/db.js');
 
 let passed = 0;
 async function test(name: string, fn: () => Promise<void>) {
@@ -45,10 +50,10 @@ class Client {
   put = (p: string, b: unknown) => this.req('PUT', p, b);
 }
 
-await connectDb(process.env.MONGODB_URI);
-await mongoose.connection.dropDatabase();
-await connectDb(process.env.MONGODB_URI).catch(() => undefined);
-await Promise.all(Object.values(mongoose.models).map((m) => m.syncIndexes()));
+await connectDb(DB_URL);
+await query('drop schema public cascade; create schema public;');
+await disconnectDb();
+await connectDb(DB_URL); // re-applies db/schema.sql to the empty database
 await ensureSeed(() => undefined);
 
 const server = createApp().listen(0);
@@ -64,7 +69,7 @@ const ids: Record<string, string> = {};
 try {
   console.log('Seeding & authentication');
   await test('exactly the 12 specified units are seeded', async () => {
-    const all = await mongoose.connection.collection('rooms').find().toArray();
+    const all = (await query<{ name: string; category: string }>('select name, category from rooms')).rows;
     assert.equal(all.length, 12);
     assert.deepEqual(
       all.map((r) => r.name).sort(),
@@ -78,13 +83,14 @@ try {
   });
 
   await test('seeding again is idempotent and does not reset passwords', async () => {
-    const before = await User.find().select('+passwordHash').lean();
+    const hashes = async () => (await query<{ h: string }>('select password_hash as h from users order by h')).rows.map((u) => u.h);
+    const before = await hashes();
     await ensureSeed(() => undefined);
-    const after = await User.find().select('+passwordHash').lean();
+    const after = await hashes();
     assert.equal(after.length, 2);
-    assert.equal(await mongoose.connection.collection('rooms').countDocuments(), 12);
-    assert.deepEqual(after.map((u) => u.passwordHash).sort(), before.map((u) => u.passwordHash).sort());
-    assert.ok(after.every((u) => u.passwordHash.startsWith('$2')), 'passwords are bcrypt hashes');
+    assert.equal((await query('select 1 from rooms')).rowCount, 12);
+    assert.deepEqual(after, before);
+    assert.ok(after.every((h) => h.startsWith('$2')), 'passwords are bcrypt hashes');
   });
 
   await test('wrong password is rejected', async () => {
@@ -272,11 +278,11 @@ try {
 
   await test('dashboard figures match the database', async () => {
     const s = (await admin.get('/dashboard/summary')).body;
-    const db = mongoose.connection.collection('reservations');
+    const count = async (where = 'true') => (await query<{ n: number }>(`select count(*)::int as n from reservations where ${where}`)).rows[0].n;
     assert.equal(s.totalUnits, 12);
-    assert.equal(s.counts.cancelled, await db.countDocuments({ status: 'Cancelled' }));
-    assert.equal(s.counts.active, await db.countDocuments({ status: { $in: ['Reserved', 'Checked In'] } }));
-    assert.equal(s.counts.total, await db.countDocuments());
+    assert.equal(s.counts.cancelled, await count(`status = 'Cancelled'`));
+    assert.equal(s.counts.active, await count(`status in ('Reserved', 'Checked In')`));
+    assert.equal(s.counts.total, await count());
     assert.equal(s.occupiedNow, 0);
     assert.equal(s.availableTonight, 12, 'the only stay covering tonight has checked out');
   });
@@ -332,6 +338,21 @@ try {
     assert.equal(cancel.username, 'Receptionist');
   });
 
+  await test('the database itself rejects an overlapping booking written directly', async () => {
+    const { rows } = await query<{ room_id: string; guest_id: string; created_by: string; check_in: string; check_out: string }>(
+      `select room_id, guest_id, created_by, check_in, check_out from reservations where status in ('Reserved', 'Checked In') limit 1`,
+    );
+    assert.ok(rows[0], 'need an active reservation to collide with');
+    const r = rows[0];
+    await assert.rejects(
+      query(
+        `insert into reservations (reference, guest_id, room_id, check_in, check_out, created_by, updated_by) values ('HH-TEST-DIRECT', $1, $2, $3, $4, $5, $5)`,
+        [r.guest_id, r.room_id, r.check_in, r.check_out, r.created_by],
+      ),
+      (e: any) => e.code === '23P01',
+    );
+  });
+
   await test('no payment-related endpoints exist', async () => {
     for (const p of ['/payments', '/invoices', '/billing', '/transactions']) assert.equal((await admin.get(p)).status, 404);
   });
@@ -339,7 +360,7 @@ try {
   await test('data persists across an application restart', async () => {
     server.close();
     await disconnectDb();
-    await connectDb(process.env.MONGODB_URI);
+    await connectDb(DB_URL);
     const s2 = createApp().listen(0);
     const c = new Client(`http://127.0.0.1:${(s2.address() as AddressInfo).port}/api`);
     await c.post('/auth/login', { username: 'Receptionist', password: 'FrontDesk2026' });
@@ -352,5 +373,6 @@ try {
   console.log(`\nAll ${passed} tests passed.`);
 } finally {
   server.close();
-  await disconnectDb();
+  await disconnectDb().catch(() => undefined);
+  await localPg?.stop();
 }

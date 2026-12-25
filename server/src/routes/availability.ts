@@ -1,12 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { Room, publicRoom } from '../models/Room.js';
-import { Reservation } from '../models/Reservation.js';
-import { getSettings } from '../models/Setting.js';
-import { HttpError } from '../lib/errors.js';
-import { dateOnly, parseDate, fmtDate, addDays, todayIn, nightsBetween } from '../lib/dates.js';
-import { blockingInRange } from '../lib/availability.js';
-import { reservationDTO, RESERVATION_POPULATE } from '../lib/serialize.js';
+import { query } from '../db.js';
+import { getSettings, publicRoom, RESERVATION_SELECT, reservationDTO, type RoomRow } from '../lib/domain.js';
+import { dateOnly, addDays, todayIn, nightsBetween } from '../lib/dates.js';
+import { findConflicts } from '../lib/availability.js';
 
 const router = Router();
 
@@ -15,36 +12,30 @@ const checkSchema = z
     checkIn: dateOnly,
     checkOut: dateOnly,
     category: z.string().optional(),
-    excludeId: z.string().optional(),
+    excludeId: z.string().uuid().optional().or(z.literal('').transform(() => undefined)),
   })
   .refine((d) => d.checkOut > d.checkIn, { path: ['checkOut'], message: 'Check-out date must be later than the check-in date' });
 
 /** Which rooms are free for [checkIn, checkOut). */
 router.get('/', async (req, res) => {
   const p = checkSchema.parse(req.query);
-  const ci = parseDate(p.checkIn);
-  const co = parseDate(p.checkOut);
-  const [rooms, blocking] = await Promise.all([
-    Room.find({ active: true, ...(p.category ? { category: p.category } : {}) }).sort({ sortOrder: 1, name: 1 }),
-    blockingInRange(ci, co),
+  const [rooms, conflicts] = await Promise.all([
+    query<RoomRow>(
+      `select id, name, category, active, sort_order from rooms where active and ($1::text is null or category = $1) order by sort_order, name`,
+      [p.category || null],
+    ),
+    findConflicts({ checkIn: p.checkIn, checkOut: p.checkOut, excludeId: p.excludeId }),
   ]);
-  const result = rooms.map((room) => {
-    const conflicts = blocking
-      .filter((r) => r.room.equals(room._id) && String(r._id) !== p.excludeId)
-      .map((r) => ({
-        id: String(r._id),
-        reference: r.reference,
-        guestName: (r.guest as any)?.fullName ?? null,
-        checkIn: fmtDate(r.checkIn),
-        checkOut: fmtDate(r.checkOut),
-        status: r.status,
-      }));
-    return { ...publicRoom(room), available: conflicts.length === 0, conflicts };
+  const result = rooms.rows.map((room) => {
+    const mine = conflicts
+      .filter((c) => c.room_id === room.id)
+      .map((c) => ({ id: c.id, reference: c.reference, guestName: c.guest_name, checkIn: c.check_in, checkOut: c.check_out, status: c.status }));
+    return { ...publicRoom(room), available: mine.length === 0, conflicts: mine };
   });
   res.json({
     checkIn: p.checkIn,
     checkOut: p.checkOut,
-    nights: nightsBetween(ci, co),
+    nights: nightsBetween(p.checkIn, p.checkOut),
     availableCount: result.filter((r) => r.available).length,
     rooms: result,
   });
@@ -60,18 +51,24 @@ const calendarSchema = z.object({
 router.get('/calendar', async (req, res) => {
   const p = calendarSchema.parse(req.query);
   const settings = await getSettings();
-  const from = p.from ?? todayIn(settings.timezone);
+  const today = todayIn(settings.timezone);
+  const from = p.from ?? today;
   const to = addDays(from, p.days); // exclusive
-  if (!from) throw new HttpError(400, 'Invalid start date.');
-  const statusFilter = p.includeCancelled === '1' ? {} : { status: { $ne: 'Cancelled' } };
   const [rooms, reservations] = await Promise.all([
-    Room.find({ active: true }).sort({ sortOrder: 1, name: 1 }),
-    Reservation.find({ ...statusFilter, checkIn: { $lt: parseDate(to) }, checkOut: { $gt: parseDate(from) } })
-      .populate(RESERVATION_POPULATE)
-      .sort({ checkIn: 1 })
-      .lean(),
+    query<RoomRow>('select id, name, category, active, sort_order from rooms where active order by sort_order, name'),
+    query(
+      `${RESERVATION_SELECT} where r.check_in < $1 and r.check_out > $2 and ($3 or r.status <> 'Cancelled') order by r.check_in`,
+      [to, from, p.includeCancelled === '1'],
+    ),
   ]);
-  res.json({ from, to, days: p.days, today: todayIn(settings.timezone), rooms: rooms.map(publicRoom), reservations: reservations.map(reservationDTO) });
+  res.json({
+    from,
+    to,
+    days: p.days,
+    today,
+    rooms: rooms.rows.map(publicRoom),
+    reservations: reservations.rows.map((r) => reservationDTO(r)),
+  });
 });
 
 export default router;

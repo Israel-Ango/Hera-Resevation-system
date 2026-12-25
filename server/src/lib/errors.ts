@@ -1,6 +1,5 @@
 import type { ErrorRequestHandler, RequestHandler } from 'express';
 import { ZodError } from 'zod';
-import mongoose from 'mongoose';
 
 export class HttpError extends Error {
   constructor(
@@ -32,13 +31,21 @@ export const errorHandler: ErrorRequestHandler = (err, _req, res, _next) => {
     });
     return;
   }
-  if (err instanceof mongoose.Error.CastError) {
-    res.status(400).json({ error: `Invalid ${err.path}.`, code: 'INVALID_ID' });
+  // PostgreSQL errors (https://www.postgresql.org/docs/current/errcodes-appendix.html)
+  if (err?.code === '23P01') {
+    res.status(409).json({ error: 'That room is already booked for some of the selected nights.', code: 'ROOM_UNAVAILABLE' });
     return;
   }
-  if (err?.code === 11000) {
-    const field = Object.keys(err.keyValue || {})[0] || 'value';
-    res.status(409).json({ error: `A record with this ${field} already exists.`, code: 'DUPLICATE' });
+  if (err?.code === '23505') {
+    res.status(409).json({ error: 'A record with these details already exists.', code: 'DUPLICATE' });
+    return;
+  }
+  if (err?.code === '22P02') {
+    res.status(400).json({ error: 'Invalid identifier.', code: 'INVALID_ID' });
+    return;
+  }
+  if (err?.code === '23514' || err?.code === '23502') {
+    res.status(400).json({ error: 'Some of the submitted data is invalid.', code: 'VALIDATION_ERROR' });
     return;
   }
   if (err?.type === 'entity.parse.failed') {

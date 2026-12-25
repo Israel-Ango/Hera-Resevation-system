@@ -10,7 +10,8 @@
     "seed": "tsx src/seed.ts",
     "seed:prod": "node dist/seed.js",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "test": "tsx tests/integration.ts"
+    "test": "tsx tests/integration.ts",
+    "db:local": "tsx src/localDb.ts"
   },
   "engines": {
     "node": ">=20"
@@ -24,7 +25,7 @@
     "express-rate-limit": "^7.5.1",
     "helmet": "^8.3.1",
     "jsonwebtoken": "^9.0.3",
-    "mongoose": "^8.24.15",
+    "pg": "^8.23.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
@@ -34,6 +35,8 @@
     "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "@types/node": "^22.20.8",
+    "@types/pg": "^8.23.1",
+    "embedded-postgres": "^17.5.0-beta.15",
     "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   }

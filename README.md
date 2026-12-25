@@ -7,28 +7,29 @@ There are no payment, billing, invoicing or transaction features. The system cov
 | Area | Technology |
 |---|---|
 | Frontend (`client/`) | React 18, Vite, TypeScript, Tailwind CSS v4, React Router, TanStack Query, React Hook Form, Zod |
-| Backend (`server/`) | Node.js 20+, Express 5, TypeScript, Mongoose 8, bcrypt, Zod |
-| Database | MongoDB (local install or MongoDB Atlas) |
+| Backend (`server/`) | Node.js 20+, Express 5, TypeScript, node-postgres (`pg`), bcrypt, Zod |
+| Database | PostgreSQL — hosted on Supabase in production; a built-in local copy in development |
 
 ---
 
 ## 1. Quick start (local development)
 
-**You need:** Node.js 20 or newer, and MongoDB running locally (`mongodb://127.0.0.1:27017`) or a MongoDB Atlas connection string.
+**You need:** Node.js 20 or newer. Nothing else: in development the API starts its own private PostgreSQL automatically (data is kept in `server/.pgdata`, port 54329). To use Supabase or another PostgreSQL instead, set `DATABASE_URL` in `server/.env`.
 
 ### Backend
 
 ```bash
 cd server
 npm install
-cp .env.example .env        # then edit .env: set JWT_SECRET (and MONGODB_URI if not local)
+cp .env.example .env        # then edit .env: set JWT_SECRET (DATABASE_URL optional locally)
 npm run dev                 # http://localhost:4000
 ```
 
 When the API starts for the first time it:
 
-1. Creates the 12 accommodation units (only the ones that are missing; existing rooms are never overwritten).
-2. Creates the two initial accounts **only if the users collection is empty**. Restarting the server never recreates accounts or resets passwords.
+1. Creates the database tables if they don't exist yet (from `server/db/schema.sql`; it never drops or changes data).
+2. Creates the 12 accommodation units (only the ones that are missing; existing rooms are never overwritten).
+3. Creates the two initial accounts **only if the users table is empty**. Restarting the server never recreates accounts or resets passwords.
 
 You can also run the same step on its own with `npm run seed`.
 
@@ -106,7 +107,7 @@ After signing in, administrators land on `/admin` and receptionists on `/recepti
   - Reserved → Cancelled.
   - Administrators can also undo a check-in or check-out, and reinstate a cancelled booking. Reinstating re-checks availability.
 - Every status change records who made it and when, with an optional note. It also appears in the activity log.
-- **Double-booking protection:** before a reservation is saved, the API takes a short per-room lock in MongoDB and checks for overlaps against the database. This means two staff members booking the same room at the same moment can't both succeed. It works on a standalone MongoDB as well as on Atlas. The test suite fires 8 simultaneous bookings for one room and checks that exactly one is accepted.
+- **Double-booking protection, in two layers:** (1) the API saves each booking inside a database transaction that holds a per-room lock while it checks for overlaps, so two staff members booking the same room at the same moment get a clear "not available" message rather than both succeeding; (2) the database itself has an exclusion constraint (`reservations_no_overlap`) that refuses any two Reserved / Checked In stays in the same room on the same night, even if something bypassed the API. The test suite fires 8 simultaneous bookings for one room and checks that exactly one is accepted, and separately checks that a direct database insert of an overlapping stay is refused.
 - **Repeat guests:** when the name and phone number match an existing guest, the new booking is linked to that guest record. Staff can also pick an existing guest from the search box in the form. Guest details are edited on the **Guest Records** page.
 - **"Today"** means today in the hotel's time zone. It defaults to `Africa/Lagos` and can be changed in **Settings**.
 
@@ -145,20 +146,25 @@ This runs an end-to-end suite against the real API and a separate database (`her
 - data surviving an application restart;
 - the absence of any payment endpoints.
 
-Point it at another database with `TEST_MONGODB_URI`.
+Tests start their own local PostgreSQL and use a separate `hera_test` database that is wiped on every run. To use another server set `TEST_DATABASE_URL` — never point it at your real database.
 
 Type checks: `npm run typecheck` in `server/`, and `npm run typecheck` in `client/`.
 
 ---
 
-## 7. Deployment (MongoDB Atlas + Render + Vercel)
+## 7. Deployment (Supabase + Render + Vercel)
 
-### 7.1 Database: MongoDB Atlas
+### 7.1 Database: Supabase
 
-1. Create a cluster (M0 or larger) at <https://cloud.mongodb.com>.
-2. Under **Database Access**, create a database user with a strong password.
-3. Under **Network Access**, allow Render to connect. Either add Render's outbound IPs (listed on your service's *Connect* tab) or, less strictly, `0.0.0.0/0`.
-4. Copy the connection string and add a database name, for example `mongodb+srv://USER:PASS@cluster0.xxxxx.mongodb.net/hera_hospitality?retryWrites=true&w=majority`.
+1. Create a project at <https://supabase.com/dashboard> (the free plan is enough to start). Choose a region near Abuja, e.g. **West EU (London)** or **Central EU (Frankfurt)**, and save the **database password** somewhere safe.
+2. Open **Connect** (top of the project page) → **Connection string** → **Session pooler**, and copy the URI. It looks like
+   `postgresql://postgres.abcdefghijkl:[YOUR-PASSWORD]@aws-0-eu-west-2.pooler.supabase.com:5432/postgres`.
+   Replace `[YOUR-PASSWORD]` with the database password. Use the *Session pooler* string, not *Direct connection*: Render connects over IPv4, which the direct address doesn't support.
+3. That's all. You don't need to create tables: the API creates them on first start from `server/db/schema.sql`. (You can also paste that file into Supabase's **SQL Editor** and run it yourself; it is safe to run more than once.)
+
+**Viewing data:** Supabase's **Table Editor** shows every table: `reservations`, `guests`, `rooms`, `users`, `audit_logs`, `settings`, `reservation_status_history`. Make changes through the Hera app rather than editing rows by hand, so they are validated and recorded in the activity log. Passwords are stored only as bcrypt hashes.
+
+**Security:** Row Level Security is switched on for every table with no policies, so Supabase's public API keys (anon / publishable) can't read guest data. Only the Hera API, which connects with the database password, can. Don't add policies or put the database password anywhere except Render.
 
 ### 7.2 Backend: Render
 
@@ -171,7 +177,7 @@ Type checks: `npm run typecheck` in `server/`, and `npm run typecheck` in `clien
    | Variable | Value |
    |---|---|
    | `NODE_ENV` | `production` |
-   | `MONGODB_URI` | Atlas connection string |
+   | `DATABASE_URL` | Supabase *Session pooler* connection string (with your password) |
    | `JWT_SECRET` | long random string (auto-generated by the blueprint) |
    | `CORS_ORIGINS` | your Vercel URL, e.g. `https://hera-hospitality.vercel.app` |
    | `TRUST_PROXY` | `1` |
@@ -193,9 +199,10 @@ Type checks: `npm run typecheck` in `server/`, and `npm run typecheck` in `clien
 
 ## 8. Maintenance
 
-- **Backups:** enable Atlas continuous backups or scheduled snapshots. Reservations, guests and audit logs are all stored in MongoDB.
+- **Backups:** Supabase's paid plans take daily backups (Database → Backups). On the free plan, export regularly (Table Editor → export CSV, or `pg_dump` with the connection string). Everything — reservations, guests, accounts and audit logs — lives in the PostgreSQL database.
+- **Free-plan pausing:** Supabase pauses free projects after a week with no activity. Normal daily use of the system keeps it awake; if it is paused, restore it from the Supabase dashboard. Upgrade to a paid plan for production use.
 - **Staff turnover:** deactivate accounts rather than sharing passwords. Use **Reset password** to issue a temporary password; the staff member must replace it at next sign-in.
-- **Locked-out administrator:** if every administrator password is lost, connect to the database with `mongosh` and set `mustChangePassword: true` and a new bcrypt `passwordHash` on an administrator user. Alternatively, have another administrator use **Reset password**. The system always keeps at least one active administrator.
+- **Locked-out administrator:** if every administrator password is lost, open Supabase's **SQL Editor** and set a new bcrypt hash, e.g. generate one with `node -e "console.log(require('bcryptjs').hashSync('TempPass123', 12))"` in `server/`, then run `update users set password_hash = '<hash>', must_change_password = true, token_version = token_version + 1 where username = 'Administrator';`. Alternatively, have another administrator use **Reset password**. The system always keeps at least one active administrator.
 - **Rotating `JWT_SECRET`** signs everyone out, which is safe to do at any time.
 - **Updating:** run `npm outdated` in both folders, update, then run `npm test` and `npm run build` before deploying.
 - **Logs:** Render keeps the server output. Unexpected errors are logged with an `[unhandled error]` prefix, and failed audit writes with `[audit]`.
@@ -210,10 +217,13 @@ server/
     config.ts            environment configuration
     seed.ts              idempotent rooms + initial-accounts seed
     app.ts / index.ts    Express app and entry point
-    models/              User, Room, Guest, Reservation, AuditLog, Setting
+    db.ts                PostgreSQL connection pool, transactions, applies db/schema.sql
+    localDb.ts           private local PostgreSQL for development and tests
+    lib/domain.ts        types, constants and row → API mapping for users, rooms, guests, reservations
     routes/              auth, users, rooms, reservations, availability, dashboard, guests, audit, reports, settings
     middleware/auth.ts   session cookie, role checks, forced password change, CSRF header
-    lib/                 room lock, overlap queries, audit writer, dates, errors
+    lib/                 overlap queries and room lock, audit writer, dates, errors
+  db/schema.sql          tables, indexes, no-overlap constraint, row level security
   tests/integration.ts   end-to-end API tests
 client/
   src/

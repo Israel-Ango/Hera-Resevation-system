@@ -1,7 +1,8 @@
 import type { Request, Response, NextFunction, CookieOptions } from 'express';
 import jwt from 'jsonwebtoken';
 import { config } from '../config.js';
-import { User, type UserDoc, type Role } from '../models/User.js';
+import { query } from '../db.js';
+import { USER_COLUMNS, type UserRow, type Role } from '../lib/domain.js';
 import { HttpError } from '../lib/errors.js';
 
 export const SESSION_COOKIE = 'hera_session';
@@ -10,7 +11,7 @@ declare global {
   // eslint-disable-next-line @typescript-eslint/no-namespace
   namespace Express {
     interface Request {
-      user?: UserDoc;
+      user?: UserRow;
     }
   }
 }
@@ -24,8 +25,8 @@ function cookieOptions(): CookieOptions {
   };
 }
 
-export function issueSession(res: Response, user: UserDoc) {
-  const token = jwt.sign({ sub: user._id.toString(), v: user.tokenVersion }, config.jwtSecret, {
+export function issueSession(res: Response, user: UserRow) {
+  const token = jwt.sign({ sub: user.id, v: user.token_version }, config.jwtSecret, {
     expiresIn: `${config.sessionHours}h`,
   });
   res.cookie(SESSION_COOKIE, token, { ...cookieOptions(), maxAge: config.sessionHours * 3600_000 });
@@ -45,8 +46,9 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
   } catch {
     throw new HttpError(401, 'Your session has expired. Please sign in again.', 'UNAUTHENTICATED');
   }
-  const user = await User.findById(payload.sub);
-  if (!user || user.tokenVersion !== payload.v) {
+  const { rows } = await query<UserRow>(`select ${USER_COLUMNS} from users where id = $1`, [payload.sub]).catch(() => ({ rows: [] as UserRow[] }));
+  const user = rows[0];
+  if (!user || user.token_version !== payload.v) {
     throw new HttpError(401, 'Your session is no longer valid. Please sign in again.', 'UNAUTHENTICATED');
   }
   if (user.status !== 'Active') {
@@ -58,7 +60,7 @@ export async function authenticate(req: Request, _res: Response, next: NextFunct
 
 /** Blocks everything except password change until a temporary password is replaced. */
 export function requirePasswordChanged(req: Request, _res: Response, next: NextFunction) {
-  if (req.user?.mustChangePassword) {
+  if (req.user?.must_change_password) {
     throw new HttpError(403, 'You must change your password before continuing.', 'PASSWORD_CHANGE_REQUIRED');
   }
   next();
@@ -66,7 +68,7 @@ export function requirePasswordChanged(req: Request, _res: Response, next: NextF
 
 export function requireRole(...roles: Role[]) {
   return (req: Request, _res: Response, next: NextFunction) => {
-    if (!req.user || !roles.includes(req.user.role as Role)) {
+    if (!req.user || !roles.includes(req.user.role)) {
       throw new HttpError(403, 'You do not have permission to perform this action.', 'FORBIDDEN');
     }
     next();

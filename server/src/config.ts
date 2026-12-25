@@ -17,7 +17,10 @@ export const config = {
   nodeEnv,
   isProd,
   port: Number(process.env.PORT || 4000),
-  mongoUri: process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/hera_hospitality',
+  // Supabase: Project Settings → Database → Connection string → "Session pooler".
+  databaseUrl: process.env.DATABASE_URL || 'postgres://postgres:postgres@127.0.0.1:54329/hera',
+  // SSL is used automatically for any non-local database; set DATABASE_SSL=false/true to override.
+  databaseSsl: process.env.DATABASE_SSL === undefined ? undefined : process.env.DATABASE_SSL === 'true',
   jwtSecret: jwtSecret || 'dev-only-insecure-secret-do-not-use-in-production',
   corsOrigins: (process.env.CORS_ORIGINS || 'http://localhost:5173')
     .split(',')

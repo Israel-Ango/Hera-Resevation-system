@@ -1,9 +1,9 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { Room } from '../models/Room.js';
-import { Reservation } from '../models/Reservation.js';
+import { query } from '../db.js';
 import { requireRole } from '../middleware/auth.js';
-import { dateOnly, parseDate, addDays, nightsBetween, fmtDate, DAY_MS } from '../lib/dates.js';
+import type { RoomRow } from '../lib/domain.js';
+import { dateOnly, addDays, nightsBetween } from '../lib/dates.js';
 
 const router = Router();
 router.use(requireRole('Administrator'));
@@ -11,36 +11,43 @@ router.use(requireRole('Administrator'));
 const schema = z
   .object({ from: dateOnly, to: dateOnly })
   .refine((d) => d.to >= d.from, { path: ['to'], message: '"To" date must be on or after the "From" date' })
-  .refine((d) => nightsBetween(parseDate(d.from), parseDate(d.to)) <= 366, { path: ['to'], message: 'Reports are limited to one year' });
+  .refine((d) => nightsBetween(d.from, d.to) <= 366, { path: ['to'], message: 'Reports are limited to one year' });
 
 /** Occupancy for the nights from `from` to `to` inclusive. Cancelled stays are excluded. */
 router.get('/occupancy', async (req, res) => {
   const p = schema.parse(req.query);
-  const start = parseDate(p.from);
-  const end = parseDate(addDays(p.to, 1)); // exclusive
-  const nights = nightsBetween(start, end);
+  const end = addDays(p.to, 1); // exclusive
+  const nights = nightsBetween(p.from, end);
 
-  const [rooms, stays, arrivalsInPeriod] = await Promise.all([
-    Room.find({ active: true }).sort({ sortOrder: 1, name: 1 }).lean(),
-    Reservation.find({ status: { $ne: 'Cancelled' }, checkIn: { $lt: end }, checkOut: { $gt: start } }).lean(),
-    Reservation.find({ checkIn: { $gte: start, $lt: end } }).select('status checkIn checkOut').lean(),
+  const [roomsRes, staysRes, arrivalsRes] = await Promise.all([
+    query<RoomRow>('select id, name, category, active, sort_order from rooms where active order by sort_order, name'),
+    query<{ room_id: string; check_in: string; check_out: string }>(
+      `select room_id, check_in, check_out from reservations where status <> 'Cancelled' and check_in < $1 and check_out > $2`,
+      [end, p.from],
+    ),
+    query<{ status: string; check_in: string; check_out: string }>(
+      'select status, check_in, check_out from reservations where check_in >= $1 and check_in < $2',
+      [p.from, end],
+    ),
   ]);
+  const rooms = roomsRes.rows;
+  const arrivalsInPeriod = arrivalsRes.rows;
 
-  const perRoom = new Map<string, number>(rooms.map((r) => [String(r._id), 0]));
+  const perRoom = new Map<string, number>(rooms.map((r) => [r.id, 0]));
   const daily = Array.from({ length: nights }, (_, i) => ({ date: addDays(p.from, i), occupied: 0 }));
-  for (const s of stays) {
-    const a = Math.max(s.checkIn.getTime(), start.getTime());
-    const b = Math.min(s.checkOut.getTime(), end.getTime());
-    const n = Math.round((b - a) / DAY_MS);
-    if (n <= 0 || !perRoom.has(String(s.room))) continue;
-    perRoom.set(String(s.room), perRoom.get(String(s.room))! + n);
-    const offset = Math.round((a - start.getTime()) / DAY_MS);
+  for (const s of staysRes.rows) {
+    const a = s.check_in > p.from ? s.check_in : p.from;
+    const b = s.check_out < end ? s.check_out : end;
+    const n = nightsBetween(a, b);
+    if (n <= 0 || !perRoom.has(s.room_id)) continue;
+    perRoom.set(s.room_id, perRoom.get(s.room_id)! + n);
+    const offset = nightsBetween(p.from, a);
     for (let i = 0; i < n; i++) daily[offset + i].occupied++;
   }
 
   const roomRows = rooms.map((r) => {
-    const occ = perRoom.get(String(r._id)) || 0;
-    return { id: String(r._id), name: r.name, category: r.category, occupiedNights: occ, occupancyRate: nights ? occ / nights : 0 };
+    const occ = perRoom.get(r.id) || 0;
+    return { id: r.id, name: r.name, category: r.category, occupiedNights: occ, occupancyRate: nights ? occ / nights : 0 };
   });
   const categories = [...new Set(rooms.map((r) => r.category))].map((category) => {
     const rs = roomRows.filter((r) => r.category === category);
@@ -52,7 +59,7 @@ router.get('/occupancy', async (req, res) => {
   for (const r of arrivalsInPeriod) statusCounts[r.status] = (statusCounts[r.status] || 0) + 1;
   const nonCancelled = arrivalsInPeriod.filter((r) => r.status !== 'Cancelled');
   const avgStay = nonCancelled.length
-    ? nonCancelled.reduce((a, r) => a + nightsBetween(r.checkIn, r.checkOut), 0) / nonCancelled.length
+    ? nonCancelled.reduce((a, r) => a + nightsBetween(r.check_in, r.check_out), 0) / nonCancelled.length
     : 0;
 
   res.json({
@@ -70,7 +77,7 @@ router.get('/occupancy', async (req, res) => {
     rooms: roomRows,
     categories,
     daily,
-    generatedAt: fmtDate(new Date()),
+    generatedAt: new Date().toISOString().slice(0, 10),
   });
 });
 

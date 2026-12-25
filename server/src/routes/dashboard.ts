@@ -1,43 +1,46 @@
 import { Router } from 'express';
-import { Room } from '../models/Room.js';
-import { Reservation, BLOCKING_STATUSES } from '../models/Reservation.js';
-import { getSettings } from '../models/Setting.js';
-import { parseDate, addDays, todayIn } from '../lib/dates.js';
-import { blockingInRange } from '../lib/availability.js';
-import { reservationDTO, RESERVATION_POPULATE } from '../lib/serialize.js';
+import { query } from '../db.js';
+import { BLOCKING_STATUSES, getSettings, RESERVATION_SELECT, reservationDTO } from '../lib/domain.js';
+import { addDays, todayIn } from '../lib/dates.js';
+import { findConflicts } from '../lib/availability.js';
 
 const router = Router();
+
+const list = async (where: string, params: unknown[], order: string, limit?: number) =>
+  (await query(`${RESERVATION_SELECT} where ${where} order by ${order}${limit ? ` limit ${limit}` : ''}`, params)).rows.map((r) =>
+    reservationDTO(r),
+  );
 
 router.get('/summary', async (_req, res) => {
   const settings = await getSettings();
   const today = todayIn(settings.timezone);
-  const T = parseDate(today);
-  const T1 = parseDate(addDays(today, 1));
 
-  const [rooms, tonight, arrivals, departures, overdue, inHouse, upcoming, recent, statusCounts] = await Promise.all([
-    Room.find({ active: true }).select('_id').lean(),
-    blockingInRange(T, T1),
-    Reservation.find({ checkIn: T, status: { $in: ['Reserved', 'Checked In'] } }).populate(RESERVATION_POPULATE).sort({ createdAt: 1 }).lean(),
-    Reservation.find({ checkOut: T, status: { $in: ['Checked In', 'Checked Out'] } }).populate(RESERVATION_POPULATE).lean(),
-    Reservation.find({ checkOut: { $lt: T }, status: 'Checked In' }).populate(RESERVATION_POPULATE).lean(),
-    Reservation.find({ status: 'Checked In' }).populate(RESERVATION_POPULATE).sort({ checkOut: 1 }).lean(),
-    Reservation.find({ checkIn: { $gt: T }, status: 'Reserved' }).populate(RESERVATION_POPULATE).sort({ checkIn: 1 }).limit(10).lean(),
-    Reservation.find().populate(RESERVATION_POPULATE).sort({ createdAt: -1 }).limit(8).lean(),
-    Reservation.aggregate<{ _id: string; n: number }>([{ $group: { _id: '$status', n: { $sum: 1 } } }]),
+  const [rooms, tonight, arrivals, departures, overdue, inHouse, upcoming, recent, statusCounts, upcomingCount] = await Promise.all([
+    query<{ id: string }>('select id from rooms where active'),
+    findConflicts({ checkIn: today, checkOut: addDays(today, 1) }),
+    list(`r.check_in = $1 and r.status in ('Reserved', 'Checked In')`, [today], 'r.created_at'),
+    list(`r.check_out = $1 and r.status in ('Checked In', 'Checked Out')`, [today], 'r.created_at'),
+    list(`r.check_out < $1 and r.status = 'Checked In'`, [today], 'r.check_out'),
+    list(`r.status = 'Checked In'`, [], 'r.check_out'),
+    list(`r.check_in > $1 and r.status = 'Reserved'`, [today], 'r.check_in', 10),
+    list('true', [], 'r.created_at desc', 8),
+    query<{ status: string; n: number }>('select status, count(*)::int as n from reservations group by status'),
+    query<{ n: number }>(`select count(*)::int as n from reservations where check_in > $1 and status = 'Reserved'`, [today]),
   ]);
 
-  const activeRoomIds = new Set(rooms.map((r) => String(r._id)));
-  const occupiedRooms = new Set(inHouse.map((r) => String((r.room as any)._id)));
-  const bookedTonight = new Set(tonight.map((r) => String(r.room)).filter((id) => activeRoomIds.has(id)));
-  const counts = Object.fromEntries(statusCounts.map((s) => [s._id, s.n]));
-  const upcomingCount = await Reservation.countDocuments({ checkIn: { $gt: T }, status: 'Reserved' });
+  const activeRoomIds = new Set(rooms.rows.map((r) => r.id));
+  const occupiedRooms = new Set(inHouse.map((r) => r.room.id));
+  // With same-day turnover a guest leaving today doesn't hold the room tonight.
+  const bookedTonight = new Set(tonight.filter((r) => r.check_out > today).map((r) => r.room_id).filter((id) => activeRoomIds.has(id)));
+  const counts = Object.fromEntries(statusCounts.rows.map((s) => [s.status, s.n]));
+  const total = rooms.rows.length;
 
   res.json({
     today,
-    totalUnits: rooms.length,
+    totalUnits: total,
     occupiedNow: occupiedRooms.size,
     bookedTonight: bookedTonight.size,
-    availableTonight: rooms.length - bookedTonight.size,
+    availableTonight: total - bookedTonight.size,
     counts: {
       reserved: counts['Reserved'] || 0,
       checkedIn: counts['Checked In'] || 0,
@@ -45,14 +48,14 @@ router.get('/summary', async (_req, res) => {
       cancelled: counts['Cancelled'] || 0,
       active: (counts['Reserved'] || 0) + (counts['Checked In'] || 0),
       total: Object.values(counts).reduce((a, b) => a + (b as number), 0),
-      upcoming: upcomingCount,
+      upcoming: upcomingCount.rows[0].n,
     },
-    arrivalsToday: arrivals.map(reservationDTO),
-    departuresToday: departures.map(reservationDTO),
-    overdueDepartures: overdue.map(reservationDTO),
-    inHouse: inHouse.map(reservationDTO),
-    upcoming: upcoming.map(reservationDTO),
-    recent: recent.map(reservationDTO),
+    arrivalsToday: arrivals,
+    departuresToday: departures,
+    overdueDepartures: overdue,
+    inHouse,
+    upcoming,
+    recent,
     blockingStatuses: BLOCKING_STATUSES,
   });
 });

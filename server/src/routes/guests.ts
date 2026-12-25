@@ -1,53 +1,61 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { Guest, publicGuest, normalizePhone } from '../models/Guest.js';
-import { Reservation } from '../models/Reservation.js';
+import { query } from '../db.js';
+import { loadReservation, normalizePhone, publicGuest, type GuestRow } from '../lib/domain.js';
 import { HttpError } from '../lib/errors.js';
 import { logAudit } from '../lib/audit.js';
-import { fmtDate } from '../lib/dates.js';
-import { reservationDTO, RESERVATION_POPULATE } from '../lib/serialize.js';
-import { objectId, pagination, escapeRegex } from './_common.js';
+import { objectId, pagination } from './_common.js';
 
 const router = Router();
+const likeEscape = (s: string) => s.replace(/[\\%_]/g, (m) => `\\${m}`);
 
 const listSchema = z.object({ q: z.string().trim().max(100).optional(), ...pagination });
 
 router.get('/', async (req, res) => {
   const p = listSchema.parse(req.query);
-  const filter: Record<string, any> = {};
+  const params: unknown[] = [];
+  let where = '';
   if (p.q) {
-    const rx = new RegExp(escapeRegex(p.q), 'i');
+    params.push(`%${likeEscape(p.q)}%`);
+    const conds = ['g.full_name ilike $1', 'g.phone ilike $1', 'g.email ilike $1'];
     const digits = p.q.replace(/\D/g, '');
-    filter.$or = [{ fullName: rx }, { phone: rx }, { email: rx }];
-    if (digits.length >= 3) filter.$or.push({ phoneNormalized: new RegExp(escapeRegex(digits)) });
+    if (digits.length >= 3) {
+      params.push(`%${digits}%`);
+      conds.push('g.phone_normalized like $2');
+    }
+    where = `where ${conds.join(' or ')}`;
   }
-  const [guests, total] = await Promise.all([
-    Guest.find(filter).sort({ fullName: 1 }).skip((p.page - 1) * p.limit).limit(p.limit),
-    Guest.countDocuments(filter),
+  const n = params.length;
+  const [rows, total] = await Promise.all([
+    query<GuestRow & { reservation_count: number; last_check_in: string | null }>(
+      `select g.*, count(r.id)::int as reservation_count, max(r.check_in) as last_check_in
+         from guests g left join reservations r on r.guest_id = g.id
+         ${where}
+        group by g.id order by lower(g.full_name) limit $${n + 1} offset $${n + 2}`,
+      [...params, p.limit, (p.page - 1) * p.limit],
+    ),
+    query<{ n: number }>(`select count(*)::int as n from guests g ${where}`, params),
   ]);
-  const stats = await Reservation.aggregate<{ _id: any; count: number; lastCheckIn: Date }>([
-    { $match: { guest: { $in: guests.map((g) => g._id) } } },
-    { $group: { _id: '$guest', count: { $sum: 1 }, lastCheckIn: { $max: '$checkIn' } } },
-  ]);
-  const byId = new Map(stats.map((s) => [String(s._id), s]));
   res.json({
-    guests: guests.map((g) => ({
-      ...publicGuest(g),
-      reservationCount: byId.get(String(g._id))?.count ?? 0,
-      lastCheckIn: fmtDate(byId.get(String(g._id))?.lastCheckIn),
-    })),
-    total,
+    guests: rows.rows.map((g) => ({ ...publicGuest(g), reservationCount: g.reservation_count, lastCheckIn: g.last_check_in })),
+    total: total.rows[0].n,
     page: p.page,
-    pages: Math.max(1, Math.ceil(total / p.limit)),
+    pages: Math.max(1, Math.ceil(total.rows[0].n / p.limit)),
   });
 });
 
+async function getGuest(id: string) {
+  const { rows } = await query<GuestRow>('select * from guests where id = $1', [id]);
+  if (!rows[0]) throw new HttpError(404, 'Guest not found.', 'NOT_FOUND');
+  return rows[0];
+}
+
 router.get('/:id', async (req, res) => {
   const id = objectId.parse(req.params.id);
-  const guest = await Guest.findById(id);
-  if (!guest) throw new HttpError(404, 'Guest not found.', 'NOT_FOUND');
-  const reservations = await Reservation.find({ guest: id }).populate(RESERVATION_POPULATE).sort({ checkIn: -1 }).lean();
-  res.json({ guest: publicGuest(guest), reservations: reservations.map(reservationDTO) });
+  const guest = await getGuest(id);
+  const ids = await query<{ id: string }>('select id from reservations where guest_id = $1 order by check_in desc', [id]);
+  const reservations = await Promise.all(ids.rows.map((r) => loadReservation(r.id)));
+  res.json({ guest: publicGuest(guest), reservations: reservations.filter(Boolean) });
 });
 
 const updateSchema = z.object({
@@ -62,25 +70,29 @@ const updateSchema = z.object({
 router.patch('/:id', async (req, res) => {
   const id = objectId.parse(req.params.id);
   const data = updateSchema.parse(req.body);
-  const guest = await Guest.findById(id);
-  if (!guest) throw new HttpError(404, 'Guest not found.', 'NOT_FOUND');
+  const guest = await getGuest(id);
   const changes: Record<string, { from: unknown; to: unknown }> = {};
-  if (data.fullName !== undefined && data.fullName !== guest.fullName) changes.fullName = { from: guest.fullName, to: data.fullName };
-  if (data.phone !== undefined && normalizePhone(data.phone) !== guest.phoneNormalized) changes.phone = { from: guest.phone, to: data.phone };
+  if (data.fullName !== undefined && data.fullName !== guest.full_name) changes.fullName = { from: guest.full_name, to: data.fullName };
+  if (data.phone !== undefined && normalizePhone(data.phone) !== guest.phone_normalized) changes.phone = { from: guest.phone, to: data.phone };
   if (data.email !== undefined && (data.email ?? null) !== (guest.email ?? null)) changes.email = { from: guest.email, to: data.email };
-  if (data.fullName !== undefined) guest.fullName = data.fullName;
-  if (data.phone !== undefined) guest.phone = data.phone;
-  if (data.email !== undefined) guest.email = data.email;
-  await guest.save();
+  const fullName = data.fullName ?? guest.full_name;
+  const phone = data.phone ?? guest.phone;
+  const email = data.email !== undefined ? data.email : guest.email;
+  const updated = (
+    await query<GuestRow>(
+      `update guests set full_name = $2, phone = $3, phone_normalized = $4, email = $5, updated_at = now() where id = $1 returning *`,
+      [id, fullName, phone, normalizePhone(phone), email],
+    )
+  ).rows[0];
   if (Object.keys(changes).length) {
     await logAudit(req, 'GUEST_UPDATED', {
-      summary: `Updated guest record "${guest.fullName}": ${Object.keys(changes).join(', ')} changed.`,
+      summary: `Updated guest record "${updated.full_name}": ${Object.keys(changes).join(', ')} changed.`,
       entityType: 'Guest',
-      entityId: guest._id,
+      entityId: id,
       changes,
     });
   }
-  res.json({ guest: publicGuest(guest) });
+  res.json({ guest: publicGuest(updated) });
 });
 
 export default router;

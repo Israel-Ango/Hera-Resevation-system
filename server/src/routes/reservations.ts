@@ -1,19 +1,26 @@
 import { Router, type Request } from 'express';
 import { z } from 'zod';
-import { Types } from 'mongoose';
-import { Reservation, STATUSES, BLOCKING_STATUSES, type ReservationStatus } from '../models/Reservation.js';
-import { Room } from '../models/Room.js';
-import { Guest, normalizePhone } from '../models/Guest.js';
-import { getSettings } from '../models/Setting.js';
+import type { PoolClient } from 'pg';
+import { query, tx } from '../db.js';
+import {
+  STATUSES,
+  BLOCKING_STATUSES,
+  RESERVATION_SELECT,
+  getSettings,
+  loadReservation,
+  normalizePhone,
+  reservationDTO,
+  type GuestRow,
+  type ReservationStatus,
+  type RoomRow,
+} from '../lib/domain.js';
 import { isAdmin } from '../middleware/auth.js';
 import { HttpError } from '../lib/errors.js';
 import { logAudit } from '../lib/audit.js';
-import { dateOnly, parseDate, fmtDate, todayIn, nightsBetween } from '../lib/dates.js';
-import { withRoomLock } from '../lib/roomLock.js';
-import { findConflicts } from '../lib/availability.js';
+import { dateOnly, todayIn, nightsBetween } from '../lib/dates.js';
+import { findConflicts, lockRoom, type Conflict } from '../lib/availability.js';
 import { generateReference } from '../lib/reference.js';
-import { reservationDTO, RESERVATION_POPULATE } from '../lib/serialize.js';
-import { objectId, pagination, escapeRegex } from './_common.js';
+import { objectId, pagination } from './_common.js';
 
 const router = Router();
 const MAX_NIGHTS = 365;
@@ -46,7 +53,7 @@ function checkDates<T extends { checkIn?: string; checkOut?: string }>(d: T, ctx
   if (d.checkIn && d.checkOut) {
     if (d.checkOut <= d.checkIn) {
       ctx.addIssue({ code: 'custom', path: ['checkOut'], message: 'Check-out date must be later than the check-in date' });
-    } else if (nightsBetween(parseDate(d.checkIn), parseDate(d.checkOut)) > MAX_NIGHTS) {
+    } else if (nightsBetween(d.checkIn, d.checkOut) > MAX_NIGHTS) {
       ctx.addIssue({ code: 'custom', path: ['checkOut'], message: `A reservation cannot exceed ${MAX_NIGHTS} nights` });
     }
   }
@@ -58,60 +65,78 @@ const createSchema = z
 
 const updateSchema = z.object(fields).partial().superRefine(checkDates);
 
-async function populated(id: Types.ObjectId | string) {
-  const r = await Reservation.findById(id)
-    .populate(RESERVATION_POPULATE)
-    .populate({ path: 'statusHistory.changedBy', select: 'name username' })
-    .lean();
+async function mustLoad(id: string) {
+  const r = await loadReservation(id);
   if (!r) throw new HttpError(404, 'Reservation not found.', 'NOT_FOUND');
   return r;
 }
 
-function conflictError(conflicts: Awaited<ReturnType<typeof findConflicts>>, roomName: string) {
+function conflictError(conflicts: Conflict[], roomName: string) {
   return new HttpError(
     409,
     `${roomName} is not available for the selected dates. It overlaps with reservation ${conflicts
-      .map((c) => `${c.reference} (${fmtDate(c.checkIn)} → ${fmtDate(c.checkOut)})`)
+      .map((c) => `${c.reference} (${c.check_in} → ${c.check_out})`)
       .join(', ')}.`,
     'ROOM_UNAVAILABLE',
     conflicts.map((c) => ({
-      id: String(c._id),
+      id: c.id,
       reference: c.reference,
-      guestName: (c.guest as any)?.fullName,
-      checkIn: fmtDate(c.checkIn),
-      checkOut: fmtDate(c.checkOut),
+      guestName: c.guest_name,
+      checkIn: c.check_in,
+      checkOut: c.check_out,
       status: c.status,
     })),
   );
 }
 
+async function getRoom(id: string, c?: PoolClient) {
+  const { rows } = await query<RoomRow>('select id, name, category, active, sort_order from rooms where id = $1', [id], c);
+  if (!rows[0]) throw new HttpError(404, 'Room not found.', 'ROOM_NOT_FOUND');
+  return rows[0];
+}
+
+const cleanName = (s: string) => s.replace(/\s+/g, ' ').trim();
+
 /** Links to an existing guest when the phone and name match; otherwise creates a guest. */
-async function resolveGuest(input: { guestId?: string | null; guestName: string; phone: string; email: string | null }) {
-  const name = input.guestName.replace(/\s+/g, ' ').trim();
+async function resolveGuest(
+  c: PoolClient,
+  input: { guestId?: string | null; guestName: string; phone: string; email: string | null },
+): Promise<GuestRow> {
+  const name = cleanName(input.guestName);
+  const norm = normalizePhone(input.phone);
   if (input.guestId) {
-    const g = await Guest.findById(input.guestId);
-    if (!g) throw new HttpError(404, 'Selected guest record was not found.', 'GUEST_NOT_FOUND');
-    g.fullName = name;
-    g.phone = input.phone;
-    if (input.email) g.email = input.email;
-    await g.save();
+    const { rows } = await c.query<GuestRow>(
+      `update guests set full_name = $2, phone = $3, phone_normalized = $4, email = coalesce($5, email), updated_at = now()
+        where id = $1 returning *`,
+      [input.guestId, name, input.phone, norm, input.email],
+    );
+    if (!rows[0]) throw new HttpError(404, 'Selected guest record was not found.', 'GUEST_NOT_FOUND');
+    return rows[0];
+  }
+  const match = await c.query<GuestRow>(
+    `select * from guests where phone_normalized = $1 and lower(regexp_replace(trim(full_name), '\\s+', ' ', 'g')) = lower($2)
+      order by created_at limit 1`,
+    [norm, name],
+  );
+  if (match.rows[0]) {
+    const g = match.rows[0];
+    if (input.email && input.email !== g.email) {
+      return (await c.query<GuestRow>('update guests set email = $2, updated_at = now() where id = $1 returning *', [g.id, input.email])).rows[0];
+    }
     return g;
   }
-  const candidates = await Guest.find({ phoneNormalized: normalizePhone(input.phone) });
-  const match = candidates.find((c) => c.fullName.replace(/\s+/g, ' ').trim().toLowerCase() === name.toLowerCase());
-  if (match) {
-    if (input.email && input.email !== match.email) {
-      match.email = input.email;
-      await match.save();
-    }
-    return match;
-  }
-  return Guest.create({ fullName: name, phone: input.phone, email: input.email });
+  return (
+    await c.query<GuestRow>('insert into guests (full_name, phone, phone_normalized, email) values ($1, $2, $3, $4) returning *', [
+      name,
+      input.phone,
+      norm,
+      input.email,
+    ])
+  ).rows[0];
 }
 
 async function hotelToday() {
-  const s = await getSettings();
-  return todayIn(s.timezone);
+  return todayIn((await getSettings()).timezone);
 }
 
 // ---------- List & search ----------
@@ -127,60 +152,71 @@ const listSchema = z.object({
   ...pagination,
 });
 
+const SORTS: Record<string, string> = {
+  checkIn: 'r.check_in asc',
+  '-checkIn': 'r.check_in desc',
+  checkOut: 'r.check_out asc',
+  createdAt: 'r.created_at asc',
+  '-createdAt': 'r.created_at desc',
+};
+
+const likeEscape = (s: string) => s.replace(/[\\%_]/g, (m) => `\\${m}`);
+
 router.get('/', async (req, res) => {
   const p = listSchema.parse(req.query);
-  const filter: Record<string, any> = {};
-  const and: Record<string, any>[] = [];
+  const where: string[] = [];
+  const params: unknown[] = [];
+  const add = (v: unknown) => {
+    params.push(v);
+    return `$${params.length}`;
+  };
 
   if (p.status) {
-    const statuses = p.status.split(',').map((s) => s.trim()).filter((s): s is ReservationStatus => (STATUSES as readonly string[]).includes(s));
-    if (statuses.length) filter.status = { $in: statuses };
+    const statuses = p.status.split(',').map((s) => s.trim()).filter((s) => (STATUSES as readonly string[]).includes(s));
+    if (statuses.length) where.push(`r.status = any(${add(statuses)})`);
   }
-  if (p.roomId) filter.room = new Types.ObjectId(p.roomId);
-  if (p.guestId) filter.guest = new Types.ObjectId(p.guestId);
-  if (p.category) {
-    const roomIds = await Room.find({ category: p.category }).distinct('_id');
-    and.push({ room: { $in: roomIds } });
-  }
-  if (p.from) and.push({ checkOut: { $gte: parseDate(p.from) } });
-  if (p.to) and.push({ checkIn: { $lte: parseDate(p.to) } });
+  if (p.roomId) where.push(`r.room_id = ${add(p.roomId)}`);
+  if (p.guestId) where.push(`r.guest_id = ${add(p.guestId)}`);
+  if (p.category) where.push(`rm.category = ${add(p.category)}`);
+  if (p.from) where.push(`r.check_out >= ${add(p.from)}`);
+  if (p.to) where.push(`r.check_in <= ${add(p.to)}`);
   if (p.q) {
-    const rx = new RegExp(escapeRegex(p.q), 'i');
+    const like = add(`%${likeEscape(p.q)}%`);
+    const conds = [`r.reference ilike ${like}`, `g.full_name ilike ${like}`, `g.phone ilike ${like}`, `g.email ilike ${like}`, `rm.name ilike ${like}`];
     const digits = p.q.replace(/\D/g, '');
-    const guestOr: Record<string, any>[] = [{ fullName: rx }, { phone: rx }, { email: rx }];
-    if (digits.length >= 3) guestOr.push({ phoneNormalized: new RegExp(escapeRegex(digits)) });
-    const [guestIds, roomIds] = await Promise.all([
-      Guest.find({ $or: guestOr }).distinct('_id'),
-      Room.find({ name: rx }).distinct('_id'),
-    ]);
-    and.push({ $or: [{ reference: rx }, { guest: { $in: guestIds } }, { room: { $in: roomIds } }] });
+    if (digits.length >= 3) conds.push(`g.phone_normalized like ${add(`%${digits}%`)}`);
+    where.push(`(${conds.join(' or ')})`);
   }
-  if (and.length) filter.$and = and;
+  const whereSql = where.length ? `where ${where.join(' and ')}` : '';
+  const countParams = [...params];
+  const limit = add(p.limit);
+  const offset = add((p.page - 1) * p.limit);
 
-  const sortField = p.sort.replace('-', '');
-  const sort: Record<string, 1 | -1> = { [sortField]: p.sort.startsWith('-') ? -1 : 1, _id: -1 };
   const [items, total] = await Promise.all([
-    Reservation.find(filter).sort(sort).skip((p.page - 1) * p.limit).limit(p.limit).populate(RESERVATION_POPULATE).lean(),
-    Reservation.countDocuments(filter),
+    query(`${RESERVATION_SELECT} ${whereSql} order by ${SORTS[p.sort]}, r.id desc limit ${limit} offset ${offset}`, params),
+    query<{ n: number }>(
+      `select count(*)::int as n from reservations r join guests g on g.id = r.guest_id join rooms rm on rm.id = r.room_id ${whereSql}`,
+      countParams,
+    ),
   ]);
+  const n = total.rows[0].n;
   res.json({
-    reservations: items.map(reservationDTO),
-    total,
+    reservations: items.rows.map((r) => reservationDTO(r)),
+    total: n,
     page: p.page,
-    pages: Math.max(1, Math.ceil(total / p.limit)),
+    pages: Math.max(1, Math.ceil(n / p.limit)),
   });
 });
 
 router.get('/:id', async (req, res) => {
   const id = objectId.parse(req.params.id);
-  res.json({ reservation: reservationDTO(await populated(id)) });
+  res.json({ reservation: await mustLoad(id) });
 });
 
 // ---------- Create ----------
 router.post('/', async (req, res) => {
   const data = createSchema.parse(req.body);
-  const room = await Room.findById(data.roomId);
-  if (!room) throw new HttpError(404, 'Room not found.', 'ROOM_NOT_FOUND');
+  const room = await getRoom(data.roomId);
   if (!room.active) throw new HttpError(400, `${room.name} is currently inactive and cannot be booked.`, 'ROOM_INACTIVE');
 
   const today = await hotelToday();
@@ -191,125 +227,142 @@ router.post('/', async (req, res) => {
     throw new HttpError(400, 'A guest can only be checked in when today falls within the stay dates.', 'INVALID_CHECKIN');
   }
 
-  const checkIn = parseDate(data.checkIn);
-  const checkOut = parseDate(data.checkOut);
-  const created = await withRoomLock(room._id, async () => {
-    const conflicts = await findConflicts(room._id, checkIn, checkOut);
+  const me = req.user!;
+  const id = await tx(async (c) => {
+    await lockRoom(c, room.id);
+    const conflicts = await findConflicts({ roomId: room.id, checkIn: data.checkIn, checkOut: data.checkOut }, c);
     if (conflicts.length) throw conflictError(conflicts, room.name);
-    const guest = await resolveGuest({ guestId: data.guestId, guestName: data.guestName, phone: data.phone, email: data.email });
-    return Reservation.create({
-      reference: await generateReference(today),
-      guest: guest._id,
-      room: room._id,
-      checkIn,
-      checkOut,
-      numberOfGuests: data.numberOfGuests ?? null,
-      notes: data.notes?.trim() || '',
-      status: data.status,
-      statusHistory: [{ status: data.status, changedBy: req.user!._id, changedAt: new Date(), note: 'Reservation created' }],
-      createdBy: req.user!._id,
-      updatedBy: req.user!._id,
-    });
+    const guest = await resolveGuest(c, { guestId: data.guestId, guestName: data.guestName, phone: data.phone, email: data.email });
+    const reference = await generateReference(today, c);
+    const { rows } = await c.query<{ id: string }>(
+      `insert into reservations (reference, guest_id, room_id, check_in, check_out, number_of_guests, notes, status, created_by, updated_by)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9) returning id`,
+      [reference, guest.id, room.id, data.checkIn, data.checkOut, data.numberOfGuests ?? null, data.notes?.trim() || '', data.status, me.id],
+    );
+    await c.query(
+      `insert into reservation_status_history (reservation_id, status, changed_by, note) values ($1, $2, $3, 'Reservation created')`,
+      [rows[0].id, data.status, me.id],
+    );
+    return rows[0].id;
   });
 
-  const dto = reservationDTO(await populated(created._id));
+  const dto = await mustLoad(id);
   await logAudit(req, 'RESERVATION_CREATED', {
-    summary: `Created reservation ${dto.reference} for ${dto.guest && 'fullName' in dto.guest ? dto.guest.fullName : 'guest'} in ${room.name}, ${dto.checkIn} → ${dto.checkOut} (${dto.nights} night${dto.nights === 1 ? '' : 's'}).`,
+    summary: `Created reservation ${dto.reference} for ${dto.guest.fullName} in ${room.name}, ${dto.checkIn} → ${dto.checkOut} (${dto.nights} night${dto.nights === 1 ? '' : 's'}).`,
     entityType: 'Reservation',
-    entityId: created._id,
+    entityId: id,
     reference: dto.reference,
   });
   res.status(201).json({ reservation: dto });
 });
 
 // ---------- Edit ----------
+interface ExistingRow {
+  id: string;
+  reference: string;
+  room_id: string;
+  check_in: string;
+  check_out: string;
+  number_of_guests: number | null;
+  notes: string;
+  status: ReservationStatus;
+  guest: GuestRow;
+  room_name: string;
+}
+
 router.patch('/:id', async (req, res) => {
   const id = objectId.parse(req.params.id);
   const data = updateSchema.parse(req.body);
-  const existing = await Reservation.findById(id).populate('guest').populate('room');
-  if (!existing) throw new HttpError(404, 'Reservation not found.', 'NOT_FOUND');
-  if (!isAdmin(req) && ['Cancelled', 'Checked Out'].includes(existing.status)) {
-    throw new HttpError(403, `${existing.status} reservations can only be edited by an administrator.`, 'FORBIDDEN');
-  }
-
-  const oldGuest = existing.guest as any;
-  const oldRoom = existing.room as any;
-  const next = {
-    checkIn: data.checkIn ?? fmtDate(existing.checkIn)!,
-    checkOut: data.checkOut ?? fmtDate(existing.checkOut)!,
-    roomId: data.roomId ?? String(oldRoom._id),
-  };
-  if (next.checkOut <= next.checkIn) {
-    throw new HttpError(400, 'checkOut: Check-out date must be later than the check-in date', 'VALIDATION_ERROR');
-  }
-  const datesOrRoomChanged =
-    next.checkIn !== fmtDate(existing.checkIn) || next.checkOut !== fmtDate(existing.checkOut) || next.roomId !== String(oldRoom._id);
-
-  const room = next.roomId === String(oldRoom._id) ? oldRoom : await Room.findById(next.roomId);
-  if (!room) throw new HttpError(404, 'Room not found.', 'ROOM_NOT_FOUND');
-  if (next.roomId !== String(oldRoom._id) && !room.active) {
-    throw new HttpError(400, `${room.name} is currently inactive and cannot be booked.`, 'ROOM_INACTIVE');
-  }
-  if (existing.status === 'Checked In' && next.checkIn !== fmtDate(existing.checkIn) && !isAdmin(req)) {
-    throw new HttpError(400, 'The check-in date of a guest who has already checked in cannot be changed.', 'INVALID_EDIT');
-  }
+  const me = req.user!;
 
   const changes: Record<string, { from: unknown; to: unknown }> = {};
   const record = (k: string, from: unknown, to: unknown) => {
     if ((from ?? null) !== (to ?? null)) changes[k] = { from: from ?? null, to: to ?? null };
   };
 
-  await withRoomLock(room._id, async () => {
-    if (datesOrRoomChanged && BLOCKING_STATUSES.includes(existing.status as ReservationStatus)) {
-      const conflicts = await findConflicts(room._id, parseDate(next.checkIn), parseDate(next.checkOut), existing._id);
+  const reference = await tx(async (c) => {
+    const { rows } = await c.query<ExistingRow>(
+      `select r.id, r.reference, r.room_id, r.check_in, r.check_out, r.number_of_guests, r.notes, r.status,
+              row_to_json(g) as guest, rm.name as room_name
+         from reservations r join guests g on g.id = r.guest_id join rooms rm on rm.id = r.room_id
+        where r.id = $1 for update of r`,
+      [id],
+    );
+    const existing = rows[0];
+    if (!existing) throw new HttpError(404, 'Reservation not found.', 'NOT_FOUND');
+    if (!isAdmin(req) && ['Cancelled', 'Checked Out'].includes(existing.status)) {
+      throw new HttpError(403, `${existing.status} reservations can only be edited by an administrator.`, 'FORBIDDEN');
+    }
+
+    const next = {
+      checkIn: data.checkIn ?? existing.check_in,
+      checkOut: data.checkOut ?? existing.check_out,
+      roomId: data.roomId ?? existing.room_id,
+    };
+    if (next.checkOut <= next.checkIn) {
+      throw new HttpError(400, 'checkOut: Check-out date must be later than the check-in date', 'VALIDATION_ERROR');
+    }
+    const roomChanged = next.roomId !== existing.room_id;
+    const datesOrRoomChanged = roomChanged || next.checkIn !== existing.check_in || next.checkOut !== existing.check_out;
+    const room = roomChanged ? await getRoom(next.roomId, c) : { id: existing.room_id, name: existing.room_name, active: true };
+    if (roomChanged && !room.active) {
+      throw new HttpError(400, `${room.name} is currently inactive and cannot be booked.`, 'ROOM_INACTIVE');
+    }
+    if (existing.status === 'Checked In' && next.checkIn !== existing.check_in && !isAdmin(req)) {
+      throw new HttpError(400, 'The check-in date of a guest who has already checked in cannot be changed.', 'INVALID_EDIT');
+    }
+
+    await lockRoom(c, room.id);
+    if (datesOrRoomChanged && BLOCKING_STATUSES.includes(existing.status)) {
+      const conflicts = await findConflicts({ roomId: room.id, checkIn: next.checkIn, checkOut: next.checkOut, excludeId: id }, c);
       if (conflicts.length) throw conflictError(conflicts, room.name);
     }
 
     // Guest details
-    const guestName = data.guestName ?? oldGuest.fullName;
-    const guestPhone = data.phone ?? oldGuest.phone;
-    const guestEmail = data.email !== undefined ? data.email : oldGuest.email;
+    const old = existing.guest;
+    const guestName = data.guestName ?? old.full_name;
+    const guestPhone = data.phone ?? old.phone;
+    const guestEmail = data.email !== undefined ? data.email : old.email;
     const identityChanged =
-      (data.guestId && data.guestId !== String(oldGuest._id)) ||
-      guestName.replace(/\s+/g, ' ').trim().toLowerCase() !== oldGuest.fullName.toLowerCase() ||
-      normalizePhone(guestPhone) !== oldGuest.phoneNormalized;
+      (data.guestId && data.guestId !== old.id) ||
+      cleanName(guestName).toLowerCase() !== cleanName(old.full_name).toLowerCase() ||
+      normalizePhone(guestPhone) !== old.phone_normalized;
+    let guestId = old.id;
     if (identityChanged) {
-      const g = await resolveGuest({ guestId: data.guestId ?? null, guestName, phone: guestPhone, email: guestEmail });
-      record('guest', `${oldGuest.fullName} (${oldGuest.phone})`, `${g.fullName} (${g.phone})`);
-      existing.guest = g._id as any;
-    } else if ((guestEmail ?? null) !== (oldGuest.email ?? null) || guestPhone !== oldGuest.phone) {
-      record('guestEmail', oldGuest.email, guestEmail);
-      await Guest.updateOne({ _id: oldGuest._id }, { $set: { email: guestEmail, phone: guestPhone } });
+      const g = await resolveGuest(c, { guestId: data.guestId ?? null, guestName, phone: guestPhone, email: guestEmail });
+      record('guest', `${old.full_name} (${old.phone})`, `${g.full_name} (${g.phone})`);
+      guestId = g.id;
+    } else if ((guestEmail ?? null) !== (old.email ?? null) || guestPhone !== old.phone) {
+      record('guestEmail', old.email, guestEmail);
+      await c.query('update guests set email = $2, phone = $3, updated_at = now() where id = $1', [old.id, guestEmail, guestPhone]);
     }
 
-    record('room', oldRoom.name, room.name);
-    record('checkIn', fmtDate(existing.checkIn), next.checkIn);
-    record('checkOut', fmtDate(existing.checkOut), next.checkOut);
-    existing.room = room._id;
-    existing.checkIn = parseDate(next.checkIn);
-    existing.checkOut = parseDate(next.checkOut);
-    if (data.numberOfGuests !== undefined) {
-      record('numberOfGuests', existing.numberOfGuests, data.numberOfGuests);
-      existing.numberOfGuests = data.numberOfGuests ?? null;
-    }
-    if (data.notes !== undefined) {
-      const notes = data.notes.trim();
-      if (notes !== (existing.notes || '')) changes.notes = { from: existing.notes || '', to: notes };
-      existing.notes = notes;
-    }
-    existing.updatedBy = req.user!._id;
-    await existing.save();
+    record('room', existing.room_name, room.name);
+    record('checkIn', existing.check_in, next.checkIn);
+    record('checkOut', existing.check_out, next.checkOut);
+    const numberOfGuests = data.numberOfGuests !== undefined ? (data.numberOfGuests ?? null) : existing.number_of_guests;
+    record('numberOfGuests', existing.number_of_guests, numberOfGuests);
+    const notes = data.notes !== undefined ? data.notes.trim() : existing.notes;
+    if (notes !== (existing.notes || '')) changes.notes = { from: existing.notes || '', to: notes };
+
+    await c.query(
+      `update reservations set guest_id = $2, room_id = $3, check_in = $4, check_out = $5, number_of_guests = $6, notes = $7,
+              updated_by = $8, updated_at = now()
+        where id = $1`,
+      [id, guestId, room.id, next.checkIn, next.checkOut, numberOfGuests, notes, me.id],
+    );
+    return existing.reference;
   });
 
-  const dto = reservationDTO(await populated(id));
+  const dto = await mustLoad(id);
   if (Object.keys(changes).length) {
     await logAudit(req, 'RESERVATION_UPDATED', {
-      summary: `Edited reservation ${dto.reference}: ${Object.entries(changes)
+      summary: `Edited reservation ${reference}: ${Object.entries(changes)
         .map(([k, v]) => (k === 'notes' ? 'notes updated' : `${k} ${v.from ?? '—'} → ${v.to ?? '—'}`))
         .join('; ')}.`,
       entityType: 'Reservation',
-      entityId: existing._id,
-      reference: dto.reference,
+      entityId: id,
+      reference,
       changes,
     });
   }
@@ -336,50 +389,58 @@ const statusSchema = z.object({
 });
 
 async function changeStatus(req: Request, id: string, status: ReservationStatus, note?: string) {
-  const r = await Reservation.findById(id).populate('room', 'name');
-  if (!r) throw new HttpError(404, 'Reservation not found.', 'NOT_FOUND');
-  const from = r.status as ReservationStatus;
-  if (from === status) throw new HttpError(400, `Reservation is already ${status}.`, 'NO_CHANGE');
-  const allowed = (isAdmin(req) ? ADMIN_TRANSITIONS : RECEPTION_TRANSITIONS)[from];
-  if (!allowed.includes(status)) {
-    throw new HttpError(
-      isAdmin(req) ? 400 : 403,
-      `A reservation that is ${from} cannot be changed to ${status}${isAdmin(req) ? '' : ' by front-desk staff'}.`,
-      'INVALID_TRANSITION',
-    );
-  }
+  const admin = isAdmin(req);
   const today = await hotelToday();
-  if (status === 'Checked In') {
-    const ci = fmtDate(r.checkIn)!;
-    const co = fmtDate(r.checkOut)!;
-    if (today < ci) throw new HttpError(400, `This reservation starts on ${ci}. Edit the check-in date to check the guest in early.`, 'EARLY_CHECKIN');
-    if (today >= co && !isAdmin(req)) throw new HttpError(400, `This stay ended on ${co}. Extend the check-out date first.`, 'STAY_ENDED');
-  }
-
-  const roomName = (r.room as any).name as string;
-  const apply = async () => {
-    if (!BLOCKING_STATUSES.includes(from) && BLOCKING_STATUSES.includes(status)) {
-      const conflicts = await findConflicts((r.room as any)._id, r.checkIn, r.checkOut, r._id);
-      if (conflicts.length) throw conflictError(conflicts, roomName);
+  const result = await tx(async (c) => {
+    const { rows } = await c.query<{ reference: string; status: ReservationStatus; room_id: string; room_name: string; check_in: string; check_out: string }>(
+      `select r.reference, r.status, r.room_id, rm.name as room_name, r.check_in, r.check_out
+         from reservations r join rooms rm on rm.id = r.room_id where r.id = $1 for update of r`,
+      [id],
+    );
+    const r = rows[0];
+    if (!r) throw new HttpError(404, 'Reservation not found.', 'NOT_FOUND');
+    const from = r.status;
+    if (from === status) throw new HttpError(400, `Reservation is already ${status}.`, 'NO_CHANGE');
+    if (!(admin ? ADMIN_TRANSITIONS : RECEPTION_TRANSITIONS)[from].includes(status)) {
+      throw new HttpError(
+        admin ? 400 : 403,
+        `A reservation that is ${from} cannot be changed to ${status}${admin ? '' : ' by front-desk staff'}.`,
+        'INVALID_TRANSITION',
+      );
     }
-    r.status = status;
-    r.statusHistory.push({ status, changedBy: req.user!._id, changedAt: new Date(), note: note || undefined });
-    if (status === 'Cancelled') r.cancellationReason = note || null;
-    if (from === 'Cancelled') r.cancellationReason = null;
-    r.updatedBy = req.user!._id;
-    await r.save();
-  };
-  if (BLOCKING_STATUSES.includes(status)) await withRoomLock((r.room as any)._id, apply);
-  else await apply();
+    if (status === 'Checked In') {
+      if (today < r.check_in) throw new HttpError(400, `This reservation starts on ${r.check_in}. Edit the check-in date to check the guest in early.`, 'EARLY_CHECKIN');
+      if (today >= r.check_out && !admin) throw new HttpError(400, `This stay ended on ${r.check_out}. Extend the check-out date first.`, 'STAY_ENDED');
+    }
+    if (!BLOCKING_STATUSES.includes(from) && BLOCKING_STATUSES.includes(status)) {
+      await lockRoom(c, r.room_id);
+      const conflicts = await findConflicts({ roomId: r.room_id, checkIn: r.check_in, checkOut: r.check_out, excludeId: id }, c);
+      if (conflicts.length) throw conflictError(conflicts, r.room_name);
+    }
+    await c.query(
+      `update reservations set status = $2::text,
+              cancellation_reason = case when $2::text = 'Cancelled' then $3::text when status = 'Cancelled' then null else cancellation_reason end,
+              updated_by = $4, updated_at = now()
+        where id = $1`,
+      [id, status, note || null, req.user!.id],
+    );
+    await c.query('insert into reservation_status_history (reservation_id, status, changed_by, note) values ($1, $2, $3, $4)', [
+      id,
+      status,
+      req.user!.id,
+      note || null,
+    ]);
+    return { from, reference: r.reference, roomName: r.room_name };
+  });
 
   await logAudit(req, status === 'Cancelled' ? 'RESERVATION_CANCELLED' : 'RESERVATION_STATUS_CHANGED', {
-    summary: `${r.reference} (${roomName}): ${from} → ${status}${note ? ` — "${note}"` : ''}.`,
+    summary: `${result.reference} (${result.roomName}): ${result.from} → ${status}${note ? ` — "${note}"` : ''}.`,
     entityType: 'Reservation',
-    entityId: r._id,
-    reference: r.reference,
-    changes: { status: { from, to: status } },
+    entityId: id,
+    reference: result.reference,
+    changes: { status: { from: result.from, to: status } },
   });
-  return reservationDTO(await populated(r._id));
+  return mustLoad(id);
 }
 
 router.post('/:id/status', async (req, res) => {

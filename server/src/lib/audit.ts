@@ -1,6 +1,7 @@
 import type { Request } from 'express';
-import type { Types } from 'mongoose';
-import { AuditLog } from '../models/AuditLog.js';
+import { query } from '../db.js';
+
+type Actor = { id: string; username: string; role: string };
 
 export async function logAudit(
   req: Request | null,
@@ -8,26 +9,30 @@ export async function logAudit(
   opts: {
     summary: string;
     entityType?: string;
-    entityId?: Types.ObjectId | string | null;
+    entityId?: string | null;
     reference?: string | null;
     changes?: unknown;
-    actor?: { _id: Types.ObjectId; username: string; role: string } | null;
+    actor?: Actor | null;
   },
 ) {
-  const actor = opts.actor ?? req?.user ?? null;
+  const actor = opts.actor !== undefined ? opts.actor : (req?.user ?? null);
   try {
-    await AuditLog.create({
-      user: actor?._id ?? null,
-      username: actor?.username ?? null,
-      role: actor?.role ?? null,
-      action,
-      entityType: opts.entityType ?? null,
-      entityId: opts.entityId ?? null,
-      reference: opts.reference ?? null,
-      summary: opts.summary,
-      changes: opts.changes ?? null,
-      ip: req?.ip ?? null,
-    });
+    await query(
+      `insert into audit_logs (user_id, username, role, action, entity_type, entity_id, reference, summary, changes, ip)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+      [
+        actor?.id ?? null,
+        actor?.username ?? null,
+        actor?.role ?? null,
+        action,
+        opts.entityType ?? null,
+        opts.entityId ?? null,
+        opts.reference ?? null,
+        opts.summary,
+        opts.changes === undefined || opts.changes === null ? null : JSON.stringify(opts.changes),
+        req?.ip ?? null,
+      ],
+    );
   } catch (err) {
     // Never fail the user's request because the audit write failed, but make it visible.
     console.error('[audit] failed to write log', err);

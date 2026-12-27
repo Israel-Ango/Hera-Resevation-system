@@ -81,4 +81,78 @@ router.get('/occupancy', async (req, res) => {
   });
 });
 
+const monthlySchema = z.object({ year: z.coerce.number().int().min(2000).max(2100) });
+
+/**
+ * Twelve-month summary for one calendar year. Occupancy counts the nights of each
+ * month (cancelled stays excluded); booking counts use the check-in month.
+ */
+router.get('/monthly', async (req, res) => {
+  const { year } = monthlySchema.parse(req.query);
+  const start = `${year}-01-01`;
+  const end = `${year + 1}-01-01`; // exclusive
+
+  const [roomsRes, staysRes, arrivalsRes] = await Promise.all([
+    query<{ n: number }>('select count(*)::int as n from rooms where active'),
+    query<{ check_in: string; check_out: string }>(
+      `select r.check_in, r.check_out from reservations r join rooms rm on rm.id = r.room_id
+        where rm.active and r.status <> 'Cancelled' and r.check_in < $1 and r.check_out > $2`,
+      [end, start],
+    ),
+    query<{ status: string; check_in: string; check_out: string; guest_id: string }>(
+      'select status, check_in, check_out, guest_id from reservations where check_in >= $1 and check_in < $2',
+      [start, end],
+    ),
+  ]);
+  const totalRooms = roomsRes.rows[0].n;
+
+  const months = Array.from({ length: 12 }, (_, i) => {
+    const mStart = `${year}-${String(i + 1).padStart(2, '0')}-01`;
+    const mEnd = i === 11 ? end : `${year}-${String(i + 2).padStart(2, '0')}-01`;
+    const nights = nightsBetween(mStart, mEnd);
+    let occupied = 0;
+    for (const st of staysRes.rows) {
+      const a = st.check_in > mStart ? st.check_in : mStart;
+      const b = st.check_out < mEnd ? st.check_out : mEnd;
+      if (b > a) occupied += nightsBetween(a, b);
+    }
+    const arrivals = arrivalsRes.rows.filter((r) => r.check_in >= mStart && r.check_in < mEnd);
+    const kept = arrivals.filter((r) => r.status !== 'Cancelled');
+    const cancelled = arrivals.length - kept.length;
+    const available = totalRooms * nights;
+    return {
+      month: mStart.slice(0, 7),
+      nights,
+      occupiedRoomNights: occupied,
+      availableRoomNights: available,
+      occupancyRate: available ? occupied / available : 0,
+      reservations: arrivals.length,
+      cancelled,
+      cancellationRate: arrivals.length ? cancelled / arrivals.length : 0,
+      guests: new Set(kept.map((r) => r.guest_id)).size,
+      averageLengthOfStay: kept.length
+        ? Math.round((kept.reduce((t, r) => t + nightsBetween(r.check_in, r.check_out), 0) / kept.length) * 10) / 10
+        : 0,
+    };
+  });
+
+  const sum = (k: 'occupiedRoomNights' | 'availableRoomNights' | 'reservations' | 'cancelled') => months.reduce((t, m) => t + m[k], 0);
+  const kept = arrivalsRes.rows.filter((r) => r.status !== 'Cancelled');
+  const totals = {
+    occupiedRoomNights: sum('occupiedRoomNights'),
+    availableRoomNights: sum('availableRoomNights'),
+    occupancyRate: sum('availableRoomNights') ? sum('occupiedRoomNights') / sum('availableRoomNights') : 0,
+    reservations: sum('reservations'),
+    cancelled: sum('cancelled'),
+    cancellationRate: sum('reservations') ? sum('cancelled') / sum('reservations') : 0,
+    guests: new Set(kept.map((r) => r.guest_id)).size,
+    averageLengthOfStay: kept.length
+      ? Math.round((kept.reduce((t, r) => t + nightsBetween(r.check_in, r.check_out), 0) / kept.length) * 10) / 10
+      : 0,
+  };
+  const busiest = months.reduce((b, m) => (m.occupiedRoomNights > b.occupiedRoomNights ? m : b), months[0]);
+
+  res.json({ year, totalRooms, months, totals, busiestMonth: busiest.occupiedRoomNights > 0 ? busiest.month : null });
+});
+
 export default router;

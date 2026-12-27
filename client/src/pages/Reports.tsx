@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { useQuery } from '@tanstack/react-query';
 import { Card, CardHeader, PageHeader, Spinner, ErrorState, Field, Input, StatCard, Table, Th, Td, Button } from '@/components/ui';
 import { useHotelToday } from '@/lib/hooks';
@@ -20,6 +21,26 @@ interface Report {
   rooms: { id: string; name: string; category: string; occupiedNights: number; occupancyRate: number }[];
   categories: { category: string; rooms: number; occupiedNights: number; availableNights: number; occupancyRate: number }[];
   daily: { date: string; occupied: number }[];
+}
+
+interface MonthRow {
+  month: string; // YYYY-MM
+  nights: number;
+  occupiedRoomNights: number;
+  availableRoomNights: number;
+  occupancyRate: number;
+  reservations: number;
+  cancelled: number;
+  cancellationRate: number;
+  guests: number;
+  averageLengthOfStay: number;
+}
+interface MonthlyReport {
+  year: number;
+  totalRooms: number;
+  months: MonthRow[];
+  totals: Omit<MonthRow, 'month' | 'nights'>;
+  busiestMonth: string | null;
 }
 
 const pct = (n: number) => `${Math.round(n * 1000) / 10}%`;
@@ -55,6 +76,13 @@ export default function ReportsPage() {
         </div>
       </Card>
       {!valid ? null : q.isLoading ? <Spinner /> : q.error ? <ErrorState error={q.error} onRetry={() => q.refetch()} /> : <ReportBody r={q.data!} />}
+      <MonthlyBreakdown
+        today={today}
+        onPickMonth={(m) => {
+          preset(`${m}-01`, monthEnd(`${m}-01`));
+          window.scrollTo({ top: 0, behavior: window.matchMedia('(prefers-reduced-motion: reduce)').matches ? 'auto' : 'smooth' });
+        }}
+      />
     </>
   );
 }
@@ -139,6 +167,111 @@ function ReportBody({ r }: { r: Report }) {
           </tbody>
         </Table>
       </Card>
+    </>
+  );
+}
+
+function MonthlyBreakdown({ today, onPickMonth }: { today: string; onPickMonth: (month: string) => void }) {
+  const thisYear = Number(today.slice(0, 4));
+  const thisMonth = today.slice(0, 7);
+  const [year, setYear] = useState(thisYear);
+  const q = useQuery({
+    queryKey: ['report-monthly', year],
+    queryFn: () => api.get<MonthlyReport>('/reports/monthly', { year: String(year) }),
+  });
+  const monthName = (m: string) => fmtDate(`${m}-01`, { month: 'long' });
+
+  return (
+    <Card className="mt-6">
+      <CardHeader
+        title="Monthly breakdown"
+        subtitle="Occupancy counts the nights in each month; bookings and cancellations count by check-in month. Click a month to see it in detail above."
+        action={
+          <div className="flex items-center gap-1">
+            <Button variant="outline" size="sm" onClick={() => setYear(year - 1)} aria-label="Previous year"><ChevronLeft className="size-4" /></Button>
+            <span className="w-14 text-center font-display text-lg tabular-nums text-ink-900">{year}</span>
+            <Button variant="outline" size="sm" onClick={() => setYear(year + 1)} aria-label="Next year"><ChevronRight className="size-4" /></Button>
+          </div>
+        }
+      />
+      {q.isLoading ? (
+        <Spinner />
+      ) : q.error ? (
+        <ErrorState error={q.error} onRetry={() => q.refetch()} />
+      ) : (
+        <MonthlyTable r={q.data!} thisMonth={thisMonth} monthName={monthName} onPickMonth={onPickMonth} />
+      )}
+    </Card>
+  );
+}
+
+function MonthlyTable({ r, thisMonth, monthName, onPickMonth }: { r: MonthlyReport; thisMonth: string; monthName: (m: string) => string; onPickMonth: (m: string) => void }) {
+  return (
+    <>
+      <div className="grid grid-cols-2 gap-3 border-b border-ink-100 p-4 md:grid-cols-4">
+        <StatCard label={`Occupancy ${r.year}`} value={pct(r.totals.occupancyRate)} hint={`${r.totals.occupiedRoomNights} of ${r.totals.availableRoomNights} room-nights`} tone="gold" />
+        <StatCard label="Bookings" value={r.totals.reservations} hint={`${r.totals.guests} different guests`} />
+        <StatCard label="Busiest month" value={r.busiestMonth ? monthName(r.busiestMonth) : '—'} hint={r.busiestMonth ? pct(r.months.find((m) => m.month === r.busiestMonth)!.occupancyRate) + ' occupancy' : 'No stays yet'} tone="green" />
+        <StatCard label="Cancellations" value={r.totals.cancelled} hint={`${pct(r.totals.cancellationRate)} of bookings`} tone="red" />
+      </div>
+      <Table>
+        <thead>
+          <tr>
+            <Th>Month</Th>
+            <Th className="w-1/4">Occupancy</Th>
+            <Th className="text-right">Room-nights</Th>
+            <Th className="text-right">Bookings</Th>
+            <Th className="text-right">Cancelled</Th>
+            <Th className="text-right">Guests</Th>
+            <Th className="text-right">Avg stay</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {r.months.map((m) => {
+            const current = m.month === thisMonth;
+            const busiest = m.month === r.busiestMonth;
+            return (
+              <tr
+                key={m.month}
+                onClick={() => onPickMonth(m.month)}
+                onKeyDown={(e) => (e.key === 'Enter' || e.key === ' ') && (e.preventDefault(), onPickMonth(m.month))}
+                tabIndex={0}
+                role="button"
+                aria-label={`Show ${monthName(m.month)} ${r.year} in detail`}
+                className={`cursor-pointer transition-colors hover:bg-gold-100/50 focus-visible:bg-gold-100/50 focus-visible:outline-none ${current ? 'bg-ivory' : ''}`}
+              >
+                <Td className="font-medium">
+                  {monthName(m.month)}
+                  {current && <span className="ml-2 rounded-full bg-ink-50 px-2 py-0.5 text-[11px] font-normal text-ink-600">This month</span>}
+                  {busiest && <span className="ml-2 rounded-full bg-gold-100 px-2 py-0.5 text-[11px] font-normal text-gold-700">Busiest</span>}
+                </Td>
+                <Td>
+                  <div className="flex items-center gap-2">
+                    <div className="h-2 flex-1 rounded-full bg-ink-50"><div className="h-2 rounded-full bg-gold-500" style={{ width: pct(m.occupancyRate) }} /></div>
+                    <span className="w-12 text-right text-xs tabular-nums">{pct(m.occupancyRate)}</span>
+                  </div>
+                </Td>
+                <Td className="text-right tabular-nums text-ink-600">{m.occupiedRoomNights} / {m.availableRoomNights}</Td>
+                <Td className="text-right tabular-nums">{m.reservations}</Td>
+                <Td className="text-right tabular-nums">{m.cancelled}</Td>
+                <Td className="text-right tabular-nums">{m.guests}</Td>
+                <Td className="text-right tabular-nums">{m.averageLengthOfStay ? `${m.averageLengthOfStay} n` : '—'}</Td>
+              </tr>
+            );
+          })}
+        </tbody>
+        <tfoot>
+          <tr className="border-t-2 border-ink-100 font-semibold">
+            <Td>Year total</Td>
+            <Td className="tabular-nums">{pct(r.totals.occupancyRate)}</Td>
+            <Td className="text-right tabular-nums">{r.totals.occupiedRoomNights} / {r.totals.availableRoomNights}</Td>
+            <Td className="text-right tabular-nums">{r.totals.reservations}</Td>
+            <Td className="text-right tabular-nums">{r.totals.cancelled}</Td>
+            <Td className="text-right tabular-nums">{r.totals.guests}</Td>
+            <Td className="text-right tabular-nums">{r.totals.averageLengthOfStay ? `${r.totals.averageLengthOfStay} n` : '—'}</Td>
+          </tr>
+        </tfoot>
+      </Table>
     </>
   );
 }

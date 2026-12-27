@@ -328,6 +328,31 @@ try {
     assert.equal(room1.occupiedNights, 6); // Chidi d1-d4 (3) + Bola d4-d7 clipped to d6 (3)
   });
 
+  await test('monthly breakdown matches the period report for every month, across year ends', async () => {
+    const y = Number(today.slice(0, 4));
+    let totalBookings = 0;
+    for (const year of [y, y + 1]) {
+      const r = await admin.get(`/reports/monthly?year=${year}`);
+      assert.equal(r.status, 200);
+      assert.equal(r.body.months.length, 12);
+      for (const m of r.body.months) {
+        const first = `${m.month}-01`;
+        const last = addDays(m.month === `${year}-12` ? `${year + 1}-01-01` : `${year}-${String(Number(m.month.slice(5)) + 1).padStart(2, '0')}-01`, -1);
+        const p = (await admin.get(`/reports/occupancy?from=${first}&to=${last}`)).body;
+        assert.equal(m.nights, p.nights, `${m.month} nights`);
+        assert.equal(m.occupiedRoomNights, p.occupiedRoomNights, `${m.month} occupied room-nights`);
+        assert.equal(m.availableRoomNights, p.availableRoomNights, `${m.month} available room-nights`);
+        assert.equal(m.reservations, p.reservationsStartingInPeriod, `${m.month} bookings`);
+        assert.equal(m.cancelled, p.statusCounts.Cancelled, `${m.month} cancellations`);
+      }
+      assert.equal(r.body.totals.reservations, r.body.months.reduce((t: number, m: any) => t + m.reservations, 0));
+      totalBookings += r.body.totals.reservations;
+    }
+    assert.ok(totalBookings > 0, 'test bookings appear in the monthly figures');
+    assert.equal((await desk.get(`/reports/monthly?year=${y}`)).status, 403, 'receptionists cannot see reports');
+    assert.equal((await admin.get('/reports/monthly?year=abc')).status, 400);
+  });
+
   await test('audit log records reservation activity with the acting user', async () => {
     const logs = (await admin.get('/audit-logs?limit=100')).body;
     const actions = logs.logs.map((l: any) => l.action);

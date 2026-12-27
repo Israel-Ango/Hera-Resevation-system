@@ -45,7 +45,7 @@ export default function ChangePasswordPage() {
 
   return (
     <div className="flex min-h-screen items-center justify-center px-4 py-12">
-      <div className="w-full max-w-md">
+      <div className="screen-enter w-full max-w-md">
         <div className="mb-6"><Logo /></div>
         <Card className="p-6">
           <div className="mb-5 flex items-start gap-3">

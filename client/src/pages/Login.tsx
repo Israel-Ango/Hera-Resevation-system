@@ -39,7 +39,7 @@ export default function LoginPage() {
       <div className="relative hidden overflow-hidden bg-gradient-to-br from-ink-900 via-ink-900 to-ink-800 lg:flex lg:flex-col lg:justify-between lg:p-12">
         <LotusMark className="pointer-events-none absolute -bottom-24 -right-28 h-[30rem] w-[36rem] text-gold-500/10" />
         <Logo light />
-        <div className="relative max-w-md">
+        <div className="screen-enter relative max-w-md">
           <p className="font-display text-5xl leading-tight text-ivory">Every stay, carefully recorded.</p>
           <p className="mt-4 text-ink-100/70">
             The internal reservation desk for Hera Hospitality — twelve rooms and suites, from Room 1 to Zeus.
@@ -49,7 +49,7 @@ export default function LoginPage() {
       </div>
 
       <div className="flex items-center justify-center px-4 py-12 sm:px-8">
-        <div className="w-full max-w-sm">
+        <div className="screen-enter w-full max-w-sm [animation-delay:120ms]">
           <div className="mb-8 lg:hidden"><Logo /></div>
           <h1 className="font-display text-3xl text-ink-900">Staff sign in</h1>
           <p className="mt-1 text-sm text-ink-600/80">Use the account issued by your administrator.</p>

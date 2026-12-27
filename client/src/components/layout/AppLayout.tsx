@@ -127,7 +127,10 @@ export function AppLayout() {
         <span className="w-8" />
       </header>
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8 lg:py-8">
-        <Outlet />
+        {/* Keyed by path: each new page's sections animate in; filters and searches don't re-trigger it. */}
+        <div key={location.pathname} className="page-sections">
+          <Outlet />
+        </div>
       </main>
     </div>
   );

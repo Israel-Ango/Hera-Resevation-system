@@ -38,3 +38,59 @@
     @apply outline-2 outline-offset-2 outline-gold-500;
   }
 }
+
+/* ---------- Section transitions ----------
+   Short, CSS-only entrances. `backwards` fill means no transform is left on
+   elements after the animation, so fixed-position dialogs inside pages keep
+   working. Turned off entirely for users who prefer reduced motion. */
+@keyframes hera-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: none; }
+}
+@keyframes hera-fade {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+@keyframes hera-pop {
+  from { opacity: 0; transform: translateY(14px) scale(0.98); }
+  to { opacity: 1; transform: none; }
+}
+
+/* Each top-level section of a page rises in, one after another. */
+.page-sections > * {
+  animation: hera-rise 420ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.page-sections > :nth-child(2) { animation-delay: 60ms; }
+.page-sections > :nth-child(3) { animation-delay: 120ms; }
+.page-sections > :nth-child(4) { animation-delay: 180ms; }
+.page-sections > :nth-child(5) { animation-delay: 240ms; }
+.page-sections > :nth-child(n + 6) { animation-delay: 300ms; }
+
+/* Items inside a section (e.g. dashboard figures) cascade in. */
+.stagger > * {
+  animation: hera-rise 380ms cubic-bezier(0.22, 1, 0.36, 1) backwards;
+}
+.stagger > :nth-child(1) { animation-delay: 80ms; }
+.stagger > :nth-child(2) { animation-delay: 130ms; }
+.stagger > :nth-child(3) { animation-delay: 180ms; }
+.stagger > :nth-child(4) { animation-delay: 230ms; }
+.stagger > :nth-child(5) { animation-delay: 280ms; }
+.stagger > :nth-child(6) { animation-delay: 330ms; }
+.stagger > :nth-child(n + 7) { animation-delay: 380ms; }
+
+/* Dialogs: backdrop fades, panel lifts into place. */
+.dialog-backdrop { animation: hera-fade 200ms ease-out backwards; }
+.dialog-panel { animation: hera-pop 260ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+
+/* Sign-in and password screens. */
+.screen-enter { animation: hera-rise 520ms cubic-bezier(0.22, 1, 0.36, 1) backwards; }
+
+@media (prefers-reduced-motion: reduce) {
+  .page-sections > *,
+  .stagger > *,
+  .dialog-backdrop,
+  .dialog-panel,
+  .screen-enter {
+    animation: none;
+  }
+}

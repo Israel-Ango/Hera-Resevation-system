@@ -38,7 +38,7 @@ export default function ReceptionDashboard() {
       {s.overdueDepartures.length > 0 && (
         <div className="mb-4"><Alert tone="warning">Still checked in past check-out: {s.overdueDepartures.map((r) => `${r.guest.fullName} (${r.room.name}, due ${fmtDate(r.checkOut)})`).join(', ')}.</Alert></div>
       )}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="stagger grid grid-cols-2 gap-3 md:grid-cols-4">
         <StatCard label="Arrivals today" value={s.arrivalsToday.length} icon={<LogIn className="size-5" />} tone="gold" />
         <StatCard label="Departures today" value={s.departuresToday.length} icon={<LogOut className="size-5" />} />
         <StatCard label="In house" value={s.occupiedNow} icon={<DoorOpen className="size-5" />} hint={`of ${s.totalUnits} units`} />

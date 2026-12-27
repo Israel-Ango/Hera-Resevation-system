@@ -191,8 +191,8 @@ export function Modal({ open, onClose, title, children, footer, size = 'md' }: {
   const widths = { sm: 'max-w-md', md: 'max-w-lg', lg: 'max-w-2xl' };
   return (
     <div className="fixed inset-0 z-50 flex items-end justify-center p-0 sm:items-center sm:p-4">
-      <div className="absolute inset-0 bg-ink-950/50 backdrop-blur-[1px]" onClick={onClose} />
-      <div ref={ref} role="dialog" aria-modal="true" aria-label={title} className={cn('relative flex max-h-[92vh] w-full flex-col rounded-t-2xl bg-white shadow-xl sm:rounded-2xl', widths[size])}>
+      <div className="dialog-backdrop absolute inset-0 bg-ink-950/50 backdrop-blur-[1px]" onClick={onClose} />
+      <div ref={ref} role="dialog" aria-modal="true" aria-label={title} className={cn('dialog-panel relative flex max-h-[92vh] w-full flex-col rounded-t-2xl bg-white shadow-xl sm:rounded-2xl', widths[size])}>
         <div className="flex items-center justify-between border-b border-ink-100 px-5 py-4">
           <h2 className="font-display text-lg text-ink-900">{title}</h2>
           <button onClick={onClose} className="rounded-md p-1 text-ink-600 hover:bg-ink-50" aria-label="Close"><X className="size-5" /></button>

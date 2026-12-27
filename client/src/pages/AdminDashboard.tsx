@@ -28,7 +28,7 @@ export default function AdminDashboard() {
       {s.overdueDepartures.length > 0 && (
         <div className="mb-4"><Alert tone="warning">{s.overdueDepartures.length} guest(s) are still checked in past their check-out date: {s.overdueDepartures.map((r) => `${r.guest.fullName} (${r.room.name})`).join(', ')}.</Alert></div>
       )}
-      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+      <div className="stagger grid grid-cols-2 gap-3 md:grid-cols-4">
         <StatCard label="Accommodation units" value={s.totalUnits} icon={<BedDouble className="size-5" />} hint="Active rooms & suites" />
         <StatCard label="Occupied now" value={s.occupiedNow} icon={<DoorOpen className="size-5" />} tone="gold" hint="Guests checked in" />
         <StatCard label="Available tonight" value={s.availableTonight} icon={<CalendarCheck className="size-5" />} tone="green" hint={`${s.bookedTonight} booked tonight`} />
